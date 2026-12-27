@@ -1,0 +1,297 @@
+/**
+ * End-to-end: starts the real compiled server against a test database, connects several
+ * socket.io clients and plays full games of both kinds. Needs Postgres (TEST_DATABASE_URL).
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawn, ChildProcess, execSync } from 'child_process';
+import { io, Socket } from 'socket.io-client';
+import { Client } from 'pg';
+import { resolve } from 'path';
+
+const PORT = 3299;
+const URL = `http://localhost:${PORT}`;
+const DB = process.env.TEST_DATABASE_URL || 'postgres://postgres@localhost:5432/cardgame_test';
+const START = 50000;
+let server: ChildProcess | null = null;
+
+function startServer(extra: Record<string, string> = {}) {
+  server = spawn('node', [resolve(__dirname, '../dist/main.js')], {
+    env: {
+      ...process.env, PORT: String(PORT), DATABASE_URL: DB, JWT_SECRET: 'test-secret', STARTING_CHIPS: String(START),
+      TURN_SECONDS: '1.5', SIDESHOW_SECONDS: '1', BETWEEN_HANDS_MS: '150', BOT_THINK_MIN_MS: '10', BOT_THINK_MAX_MS: '40',
+      DISCONNECT_GRACE_MS: '60000', WEB_DIST: '/nonexistent', ...extra,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stderr!.on('data', (d) => process.env.E2E_VERBOSE && process.stderr.write(d));
+  return waitFor(async () => (await fetch(`${URL}/api/health`).then((r) => r.ok).catch(() => false)), 15000);
+}
+async function stopServer(signal: NodeJS.Signals = 'SIGTERM') {
+  if (!server) return;
+  const s = server; server = null;
+  await new Promise<void>((r) => { s.once('exit', () => r()); s.kill(signal); });
+}
+async function waitFor(fn: () => boolean | Promise<boolean>, ms = 10000, step = 25) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await fn()) return; await new Promise((r) => setTimeout(r, step)); }
+  throw new Error('timed out waiting');
+}
+async function api(path: string, body?: unknown, token?: string) {
+  const r = await fetch(`${URL}/api/${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.message || 'api error');
+  return j;
+}
+
+interface Player {
+  name: string; token: string; socket: Socket; state: any; states: any[];
+  emit: (ev: string, b?: any) => Promise<any>;
+  auto: boolean; lastTurnKey: string; seenCount: number;
+}
+let counter = 0;
+async function newPlayer(prefix: string): Promise<Player> {
+  const name = `${prefix}${Date.now() % 100000}${counter++}`.slice(0, 16);
+  const { token } = await api('auth/register', { username: name, password: 'password1' });
+  return connect(name, token);
+}
+async function connect(name: string, token: string): Promise<Player> {
+  const socket = io(URL, { auth: { token }, transports: ['websocket'], reconnection: false });
+  const p: Player = {
+    name, token, socket, state: null, states: [], auto: false, lastTurnKey: '', seenCount: 0,
+    emit: (ev, b) => new Promise((res, rej) => socket.timeout(5000).emit(ev, b, (err: any, r: any) => (err ? rej(err) : res(r)))),
+  };
+  socket.on('table:state', (s) => { p.state = s; p.states.push(s); if (p.states.length > 200) p.states.shift(); if (p.auto) autoPlay(p); });
+  await new Promise<void>((r, j) => { socket.once('connect', () => r()); socket.once('connect_error', j); });
+  return p;
+}
+const rnd = (n: number) => Math.floor(Math.random() * n);
+
+/** Random but legal play, driven by each state update. */
+/** Fire-and-forget emit for the auto player (sockets may close mid-test). */
+function fire(p: Player, ev: string, b?: any) { return p.emit(ev, b).catch(() => undefined); }
+
+function autoPlay(p: Player) {
+  const s = p.state; if (!s || s.you.seat === null) return;
+  const tableId = s.id;
+  const me = s.seats[s.you.seat];
+  if (me?.sittingOut && !p.lastTurnKey.startsWith('refill') && !s.you.pendingTopUp) {
+    // Busted or timed out: buy back in and play on, like a person would.
+    p.lastTurnKey = 'refill' + s.handNo;
+    const need = Math.max(0, s.settings.minBuyIn - me.stack);
+    (need > 0 ? fire(p, 'table:topup', { tableId, amount: need }) : Promise.resolve())
+      .then(() => fire(p, 'table:sitout', { tableId, out: false }));
+    return;
+  }
+  if (!s.hand) return;
+  if (s.game === 'teenpatti') {
+    if (s.you.canSee && rnd(5) === 0) { fire(p, 'tp:see', { tableId }); }
+    if (s.you.sideShowAsk) {
+      const key = `${s.handNo}:ss:${s.hand.deadline}`;
+      if (p.lastTurnKey === key) return; p.lastTurnKey = key;
+      setTimeout(() => fire(p, 'tp:sideshow-answer', { tableId, accept: rnd(2) === 0 }), rnd(30));
+      return;
+    }
+    const l = s.you.teenpatti; if (!l) return;
+    const key = `${s.handNo}:${s.hand.deadline}`;
+    if (p.lastTurnKey === key) return; p.lastTurnKey = key;
+    const r = rnd(20);
+    const type = r === 0 ? 'pack' : r === 1 && l.show ? 'show' : r < 4 && l.sideshow ? 'sideshow' : r < 9 && l.raise ? 'raise' : 'chaal';
+    // Now and then let the clock run out instead of acting.
+    if (rnd(40) === 0) return;
+    setTimeout(() => fire(p, 'tp:act', { tableId, type }), rnd(30));
+  } else {
+    const l = s.you.holdem; if (!l) return;
+    const key = `${s.handNo}:${s.hand.deadline}`;
+    if (p.lastTurnKey === key) return; p.lastTurnKey = key;
+    if (rnd(40) === 0) return;
+    const r = rnd(10);
+    let a: any;
+    if (r === 0) a = { type: 'fold' };
+    else if (r < 3 && l.raise) a = { type: 'raise', amount: l.minRaiseTo + rnd(Math.max(1, Math.floor((l.maxRaiseTo - l.minRaiseTo) / 4))) };
+    else if (r === 3) a = { type: 'allin' };
+    else a = { type: l.check ? 'check' : 'call' };
+    setTimeout(() => fire(p, 'holdem:act', { tableId, ...a }), rnd(30));
+  }
+}
+
+async function totalChips(): Promise<number> {
+  const c = new Client({ connectionString: DB }); await c.connect();
+  const r = await c.query('select coalesce(sum(chips),0) + (select coalesce(sum(stack),0) from seats) as t, count(*) as n from users');
+  const bonus = await c.query("select coalesce(sum(delta),0) as b from ledger where reason in ('daily-bonus','refill','welcome')");
+  // Hands against bots move chips to and from the house; every hand's net is saved, so it all balances.
+  const net = await c.query('select coalesce(sum(net),0) as n from hand_players');
+  await c.end();
+  return Number(r.rows[0].t) - Number(bonus.rows[0].b) - Number(net.rows[0].n);
+}
+async function query(sql: string, params: unknown[] = []) {
+  const c = new Client({ connectionString: DB }); await c.connect();
+  const r = await c.query(sql, params); await c.end(); return r.rows;
+}
+
+beforeAll(async () => {
+  try { execSync(`psql "${DB}" -c "drop table if exists hand_players, hands, ledger, seats, users cascade"`, { stdio: 'ignore' }); } catch { /* fresh db */ }
+  await startServer();
+}, 30000);
+afterAll(async () => { await stopServer(); });
+
+/** Humans only (bots hold house chips), so wallets + seats must equal everything ever granted. */
+async function expectChipsConserved() { expect(await totalChips()).toBe(0); }
+
+describe('Hold\'em with four people', () => {
+  it('plays many hands, keeps cards private, conserves chips and saves history', async () => {
+    const ps = await Promise.all([0, 1, 2, 3].map(() => newPlayer('he')));
+    const created = await ps[0].emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
+    expect(created.ok).toBe(true);
+    const { tableId, code } = created.data;
+    for (const [i, p] of ps.entries()) {
+      const w = await p.emit('table:watch', i === 0 ? { tableId } : { code });
+      expect(w.ok).toBe(true);
+      p.auto = true;
+      const sit = await p.emit('table:sit', { tableId, seat: i * 1, buyIn: 800 + i * 600 });
+      expect(sit.ok, sit.error).toBe(true);
+    }
+    // A second seat or an out-of-range buy-in is refused.
+    expect((await ps[0].emit('table:sit', { tableId, seat: 5, buyIn: 1000 })).ok).toBe(false);
+
+    await waitFor(() => ps.every((p) => (p.state?.handNo ?? 0) >= 25), 120000, 50);
+
+    // Privacy: no state ever showed another player's cards unless they were revealed at showdown.
+    for (const p of ps) for (const s of p.states) for (const seat of s.seats) {
+      if (!seat || seat.seat === s.you.seat || !seat.cards) continue;
+      expect(s.result?.revealed?.[seat.seat]).toBeTruthy();
+    }
+    for (const p of ps) { p.auto = false; await p.emit('table:leave', { tableId }); }
+    await waitFor(async () => (await query('select count(*)::int as n from seats'))[0].n === 0, 20000);
+    await expectChipsConserved();
+    const hist = await api('history', undefined, ps[0].token);
+    expect(hist.length).toBeGreaterThan(10);
+    expect(hist[0].summary.game).toBe('holdem');
+    const stats = await api('stats', undefined, ps[1].token);
+    expect(stats[0].hands).toBeGreaterThan(10);
+    // History never leaks other players' hidden cards.
+    for (const h of hist) for (const pl of h.summary.players) {
+      expect(pl.userId).toBeUndefined();
+      if (pl.cards) expect(pl.revealed || pl.you).toBe(true);
+    }
+    for (const p of ps) p.socket.close();
+  }, 180000);
+});
+
+describe('Teen Patti with three people', () => {
+  it('plays many hands including side shows and shows, and conserves chips', async () => {
+    const ps = await Promise.all([0, 1, 2].map(() => newPlayer('tp')));
+    const created = await ps[0].emit('table:create', { game: 'teenpatti', boot: 10, bots: false });
+    const { tableId } = created.data;
+    const minBuyIn = 10 * 512 + 2 * 10 * 32 + 10;
+    for (const [i, p] of ps.entries()) {
+      await p.emit('table:watch', { tableId });
+      p.auto = true;
+      const r = await p.emit('table:sit', { tableId, seat: i, buyIn: minBuyIn + i * 1000 });
+      expect(r.ok, r.error).toBe(true);
+    }
+    expect((await ps[0].emit('tp:act', { tableId, type: 'chaal' })).ok).toBeDefined();
+    await waitFor(() => ps.every((p) => (p.state?.handNo ?? 0) >= 25), 120000, 50);
+    const logs = await query("select summary->'log' as log, summary->>'reason' as reason from hands where game='teenpatti'");
+    const types = new Set(logs.flatMap((r: any) => r.log.map((e: any) => e.type)));
+    for (const t of ['boot', 'chaal', 'raise', 'pack', 'see', 'sideshow']) expect(types.has(t), t).toBe(true);
+    expect(types.has('sideshow-accept') || types.has('sideshow-deny')).toBe(true);
+    expect(new Set(logs.map((r: any) => r.reason)).has('fold')).toBe(true);
+    // A blind player never received their own cards before seeing them.
+    for (const p of ps) for (const s of p.states) {
+      const me = s.seats[s.you.seat];
+      if (me && me.inHand && !me.seen && !s.result) expect(me.cards).toBeNull();
+    }
+    for (const p of ps) { p.auto = false; await p.emit('table:leave', { tableId }); }
+    await waitFor(async () => (await query('select count(*)::int as n from seats'))[0].n === 0, 20000);
+    await expectChipsConserved();
+    for (const p of ps) p.socket.close();
+  }, 180000);
+});
+
+describe('Seamless play', () => {
+  it('reconnects mid-hand with the same cards, and auto-folds an absent player', async () => {
+    const a = await newPlayer('rc'); const b = await newPlayer('rc');
+    const { data } = await a.emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
+    const tableId = data.tableId;
+    await a.emit('table:watch', { tableId }); await b.emit('table:watch', { tableId });
+    await a.emit('table:sit', { tableId, seat: 0, buyIn: 2000 });
+    await b.emit('table:sit', { tableId, seat: 1, buyIn: 2000 });
+    await waitFor(() => a.state?.hand && a.state.seats[0].cards?.length === 2);
+    const myCards = a.state.seats[0].cards;
+    const hand = a.state.handNo;
+    a.socket.close();
+    await waitFor(() => b.state.seats[0]?.connected === false);
+    const a2 = await connect(a.name, a.token);
+    await waitFor(() => a2.state !== null);
+    if (a2.state.handNo === hand && a2.state.hand) expect(a2.state.seats[0].cards).toEqual(myCards);
+    expect(a2.state.seats[0].connected).toBe(true);
+    // Now let a's clock run out twice: a gets sat out, and hands stop when only b is left playing.
+    b.auto = true;
+    await waitFor(() => b.state.seats[0]?.sittingOut === true, 30000);
+    const r = await a2.emit('table:sitout', { tableId, out: false });
+    expect(r.ok).toBe(true);
+    b.auto = false;
+    await a2.emit('table:leave', { tableId }); await b.emit('table:leave', { tableId });
+    await waitFor(async () => (await query('select count(*)::int as n from seats'))[0].n === 0, 20000);
+    await expectChipsConserved();
+    a2.socket.close(); b.socket.close();
+  }, 60000);
+
+  it('fills empty seats with bots for a lone player and plays', async () => {
+    const p = await newPlayer('bot');
+    await p.emit('table:watch', { tableId: 'tp-chai' });
+    const minBuyIn = 10 * 512 + 2 * 10 * 32 + 10;
+    p.auto = true;
+    expect((await p.emit('table:sit', { tableId: 'tp-chai', seat: 0, buyIn: minBuyIn })).ok).toBe(true);
+    await waitFor(() => p.state.seats.filter((x: any) => x?.isBot).length >= 1);
+    await waitFor(() => (p.state?.handNo ?? 0) >= 5, 60000);
+    p.auto = false;
+    await p.emit('table:leave', { tableId: 'tp-chai' });
+    await waitFor(() => p.state.seats.every((x: any) => !x), 20000);
+    await expectChipsConserved();
+    p.socket.close();
+  }, 90000);
+
+  it('relays voice and video signalling between two people at a table', async () => {
+    const a = await newPlayer('av'); const b = await newPlayer('av');
+    const { data } = await a.emit('table:create', { game: 'teenpatti', bots: false });
+    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { tableId: data.tableId });
+    const j1 = await a.emit('rtc:join', { tableId: data.tableId, mic: true, cam: false });
+    expect(j1.data.peers).toEqual([]);
+    const joined = new Promise<any>((r) => a.socket.once('rtc:peer-joined', r));
+    const j2 = await b.emit('rtc:join', { tableId: data.tableId, mic: true, cam: true });
+    expect(j2.data.peers.map((x: any) => x.name)).toEqual([a.name]);
+    expect((await joined).name).toBe(b.name);
+    const got = new Promise<any>((r) => a.socket.once('rtc:signal', r));
+    const bId = (await joined).userId;
+    const aId = j2.data.peers[0].userId;
+    await b.emit('rtc:signal', { to: aId, data: { kind: 'offer', sdp: 'x' } });
+    expect((await got).from).toBe(bId);
+    expect((await b.emit('rtc:signal', { to: aId, data: { kind: 'evil' } })).ok).toBe(false);
+    const left = new Promise<any>((r) => a.socket.once('rtc:peer-left', r));
+    b.socket.close();
+    expect((await left).userId).toBe(bId);
+    a.socket.close();
+  }, 30000);
+});
+
+describe('Crash safety', () => {
+  it('returns table chips to wallets if the server dies mid-hand', async () => {
+    const a = await newPlayer('cr'); const b = await newPlayer('cr');
+    const { data } = await a.emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
+    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { tableId: data.tableId });
+    await a.emit('table:sit', { tableId: data.tableId, seat: 0, buyIn: 3000 });
+    await b.emit('table:sit', { tableId: data.tableId, seat: 1, buyIn: 3000 });
+    a.auto = true; b.auto = true;
+    await waitFor(() => (a.state?.handNo ?? 0) >= 3, 30000);
+    await stopServer('SIGKILL');
+    a.socket.close(); b.socket.close();
+    await startServer();
+    expect((await query('select count(*)::int as n from seats'))[0].n).toBe(0);
+    await expectChipsConserved();
+  }, 60000);
+});
