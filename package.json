@@ -1,0 +1,14 @@
+{
+  "name": "chai-and-chips",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["packages/engine", "packages/server", "packages/web"],
+  "scripts": {
+    "build": "npm run build -w @cc/engine && npm run build -w @cc/web && npm run build -w @cc/server",
+    "start": "npm run start -w @cc/server",
+    "test": "npm test -w @cc/engine && npm test -w @cc/server",
+    "dev:server": "npm run dev -w @cc/server",
+    "dev:web": "npm run dev -w @cc/web"
+  },
+  "engines": { "node": ">=20" }
+}
