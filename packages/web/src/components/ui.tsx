@@ -43,6 +43,7 @@ const P: Record<string, string> = {
   logout: 'M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10',
   play: 'M7 5l12 7-12 7z',
   lock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3',
+  dots: 'M5 12h.01M12 12h.01M19 12h.01',
 };
 export function Icon({ name }: { name: string }) {
   return (

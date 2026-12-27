@@ -8,6 +8,7 @@ import { ChipStack } from './Chips';
 import { fmt, short, ACTION_LABEL, GAME_NAME } from '../format';
 import { sfx, isMuted, setMuted } from '../sound';
 import { Modal, useToasts, Icon } from './ui';
+import { evaluateBest, evaluateTeenPatti } from '@cc/engine';
 
 interface Props { transport: Transport; user: User; tableId: string; wallet: number | null; onExit: () => void }
 
@@ -26,13 +27,18 @@ function useLandscape() {
 
 /** Seat positions around the oval, with your seat always at the bottom. */
 function seatPositions(n: number, mySeat: number | null, landscape: boolean) {
-  const rx = landscape ? 45 : 40; const ry = landscape ? 41 : 44;
+  const rx = landscape ? 45 : 40; const ry = landscape ? 41 : 41;
   return Array.from({ length: n }, (_, seat) => {
     const d = (seat - (mySeat ?? 0) + n) % n;
     const a = Math.PI / 2 + (d * 2 * Math.PI) / n;
+    const x = 50 + rx * Math.cos(a); const y = 50 + ry * Math.sin(a);
     return {
-      x: 50 + rx * Math.cos(a), y: 50 + ry * Math.sin(a),
-      bx: 50 + rx * 0.58 * Math.cos(a), by: 50 + ry * 0.52 * Math.sin(a),
+      x, y,
+      bx: 50 + rx * (landscape ? 0.6 : 0.4) * Math.cos(a), by: 50 + ry * (landscape ? 0.56 : 0.5) * Math.sin(a),
+      // seats in the top half show their cards below the plate, toward the middle of the table
+      top: y < 40,
+      side: (y < 40 ? 'top' : x < 38 ? 'left' : x > 62 ? 'right' : 'bottom') as 'top' | 'left' | 'right' | 'bottom',
+      dx: 50 - x, dy: 50 - y,
     };
   });
 }
@@ -46,6 +52,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const [topUp, setTopUp] = useState<number | null>(null);
   const [raise, setRaise] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [muted, setMutedState] = useState(isMuted());
   const [, force] = useState(0);
   const { toasts, toast } = useToasts();
@@ -151,49 +158,66 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
 
   const renderSeat = (s: SeatView | null, i: number) => {
     const p = positions[i];
+    const vars = { left: `${p.x}%`, top: `${p.y}%`, '--dx': p.dx, '--dy': p.dy } as React.CSSProperties;
     if (!s) {
+      if (seatedAnywhere) return <div key={`e${i}`} className="seat ghost" style={vars} aria-hidden />;
       return (
-        <button key={`e${i}`} className={`seat empty ${seatedAnywhere ? 'locked' : ''}`} style={{ left: `${p.x}%`, top: `${p.y}%` }} onClick={() => openSeat(i)} disabled={seatedAnywhere}>
-          {seatedAnywhere ? <span className="empty-dot" /> : <><Icon name="plus" /><span>Sit</span></>}
+        <button key={`e${i}`} className="seat empty" style={vars} onClick={() => openSeat(i)}>
+          <Icon name="plus" /><span>Sit here</span>
         </button>
       );
     }
     const isMe = i === view.you.seat;
     const peer = peerOf(s);
     const video = isMe ? (call?.cam ? call.local : null) : peer?.cam ? peer.stream : null;
-    const ring = s.isTurn && hand?.deadline ? (hand.deadline - now) / (hand.turnMs || 1) : null;
-    const showCards = !isMe && (s.inHand || s.cards);
+    const left = s.isTurn && hand?.deadline ? Math.max(0, hand.deadline - now) : null;
+    const ring = left !== null ? left / (hand!.turnMs || 1) : null;
+    const showCards = !isMe && ((s.inHand && !s.folded) || s.cards);
     const last = s.lastAction;
+    let status = '';
+    if (s.allIn) status = 'All-in';
+    else if (s.sittingOut) status = 'Sitting out';
+    else if (!s.connected) status = 'Away';
+    else if (s.leaving) status = 'Leaving';
+    else if (!isHoldem && s.inHand && !s.folded) status = s.seen ? 'Seen' : 'Blind';
+    else if (s.folded && hand) status = isHoldem ? 'Folded' : 'Packed';
+    const cards = showCards && (
+      <div className={`seat-cards n${s.cards?.length ?? s.cardCount} ${s.cards ? 'shown' : ''}`} key={`c${view.handNo}`}>
+        {(s.cards ?? Array(s.cardCount).fill(null)).map((c, k) => (
+          <Card key={k} card={c} size={s.cards ? 'sm' : 'xs'} dim={s.folded} delay={k * 70 + i * 40} style={{ '--k': k } as React.CSSProperties} />
+        ))}
+      </div>
+    );
     return (
-      <div key={`s${i}`} className={`seat ${s.isTurn ? 'turn' : ''} ${s.folded ? 'folded' : ''} ${winners.has(i) ? 'winner' : ''} ${isMe ? 'me' : ''}`} style={{ left: `${p.x}%`, top: `${p.y}%` }}>
-        {last && view.phase === 'playing' && Date.now() + offset - last.at < 5000 && (
+      <div key={`s${i}`} style={vars}
+        className={`seat pos-${p.side} ${s.isTurn ? 'turn' : ''} ${s.folded ? 'folded' : ''} ${winners.has(i) ? 'winner' : ''} ${isMe ? 'me' : ''} ${video ? 'with-video' : ''}`}>
+        {last && view.phase === 'playing' && Date.now() + offset - last.at < 4500 && (
           <div className={`bubble a-${last.type}`} key={last.at}>{ACTION_LABEL[last.type] ?? last.type}{last.amount ? ` ${short(last.amount)}` : ''}</div>
         )}
-        <div className="seat-avatar">
-          <Avatar avatar={s.avatar} size={landscape ? 58 : 52} video={video} mirrored={isMe} ring={ring} urgent={ring !== null && ring < 0.3} />
-          {s.isDealer && <span className="dealer">D</span>}
-          {peer && (
-            <button className={`peer-mic ${peer.mic ? 'on' : ''} ${peer.mutedByMe ? 'muted' : ''}`} title={peer.mutedByMe ? `Unmute ${s.name}` : `Mute ${s.name}`}
-              onClick={() => call!.setPeerMuted(peer.userId, !peer.mutedByMe)}>
-              <Icon name={peer.mutedByMe || !peer.mic ? 'micoff' : 'mic'} />
-            </button>
-          )}
-          {isMe && call?.joined && <span className={`peer-mic self ${call.mic ? 'on' : ''}`}><Icon name={call.mic ? 'mic' : 'micoff'} /></span>}
-        </div>
-        <div className="plate">
-          <div className="plate-name">{s.isBot && <span className="bot-tag">BOT</span>}{isMe ? 'You' : s.name.replace(' (bot)', '')}</div>
-          <div className="plate-stack">{s.allIn ? <b className="allin">ALL-IN</b> : <><span className="coin" />{fmt(s.stack)}</>}</div>
-        </div>
-        {!isHoldem && s.inHand && !s.folded && <span className={`tag ${s.seen ? 'seen' : 'blind'}`}>{s.seen ? 'Seen' : 'Blind'}</span>}
-        {s.sittingOut && <span className="tag out">Sitting out</span>}
-        {!s.connected && <span className="tag away">Away</span>}
-        {s.leaving && <span className="tag out">Leaving</span>}
-        {showCards && (
-          <div className={`seat-cards n${s.cardCount || (s.cards?.length ?? 0)}`}>
-            {(s.cards ?? Array(s.cardCount).fill(null)).map((c, k) => <Card key={k} card={c} size="xs" dim={s.folded} delay={k * 60} />)}
+        {!p.top && cards}
+        <div className="pod">
+          <div className="seat-avatar">
+            <Avatar avatar={s.avatar} size={landscape ? 60 : 50} video={video} mirrored={isMe} ring={ring} urgent={ring !== null && ring < 0.3} />
+            {left !== null && <span className={`timer ${ring! < 0.3 ? 'urgent' : ''}`}>{Math.ceil(left / 1000)}</span>}
+            {s.isDealer && <span className="dealer" title="Dealer">D</span>}
+            {isHoldem && (s.isSB || s.isBB) && <span className="blind-chip">{s.isSB ? 'SB' : 'BB'}</span>}
+            {peer && (
+              <button className={`peer-mic ${peer.mic ? 'on' : ''} ${peer.mutedByMe ? 'muted' : ''}`} title={peer.mutedByMe ? `Unmute ${s.name}` : `Mute ${s.name}`}
+                onClick={() => call!.setPeerMuted(peer.userId, !peer.mutedByMe)}>
+                <Icon name={peer.mutedByMe || !peer.mic ? 'micoff' : 'mic'} />
+              </button>
+            )}
+            {isMe && call?.joined && <span className={`peer-mic self ${call.mic ? 'on' : ''}`}><Icon name={call.mic ? 'mic' : 'micoff'} /></span>}
           </div>
-        )}
+          <div className="plate">
+            <div className="plate-name">{s.isBot && <span className="bot-tag">BOT</span>}{isMe ? 'You' : s.name.replace(' (bot)', '')}</div>
+            <div className="plate-stack"><span className="coin" />{fmt(s.stack)}</div>
+            {status && <div className={`plate-status st-${status.toLowerCase().replace(/[^a-z]/g, '')}`}>{status}</div>}
+          </div>
+        </div>
+        {p.top && cards}
         {s.handName && <div className="hand-name">{s.handName}</div>}
+        {!isHoldem && s.inHand && s.total > 0 && !view.result && <div className="in-pot"><span className="coin" />{short(s.total)}</div>}
         {peer && <PeerAudio stream={peer.stream} muted={peer.mutedByMe} />}
       </div>
     );
@@ -203,6 +227,14 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const hl = view.you.holdem; const tl = view.you.teenpatti;
   const potForSizing = hand ? hand.pot + view.seats.reduce((x, s) => x + (s?.bet ?? 0), 0) : 0;
   const myCards = me?.cards ?? null;
+  let myHandLabel = '';
+  try {
+    if (myCards && me?.inHand && !me.folded) {
+      if (!isHoldem && myCards.length === 3) myHandLabel = evaluateTeenPatti(myCards).name;
+      else if (isHoldem && hand && hand.board.length >= 3) myHandLabel = evaluateBest([...myCards, ...hand.board]).name;
+      else if (isHoldem && myCards.length === 2) myHandLabel = myCards[0][0] === myCards[1][0] ? 'Pocket pair' : myCards[0][1] === myCards[1][1] ? 'Suited' : '';
+    }
+  } catch { myHandLabel = ''; }
 
   const holdemPreset = (f: number) => {
     if (!hl) return;
@@ -235,9 +267,11 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
       </header>
 
       <div className="felt-wrap">
-        <div className={`felt ${landscape ? 'wide' : 'tall'}`}>
+        <div className="felt-box"><div className={`felt ${landscape ? 'wide' : 'tall'}`}>
           <div className="felt-inner">
-            <div className="felt-logo">Chai &amp; Chips</div>
+            <div className="felt-texture" />
+            <div className="bet-line" />
+            <div className="felt-logo"><b>{isHoldem ? "Texas Hold'em" : 'Teen Patti'}</b><span>{stakes}</span></div>
             <div className="center">
               {hand && isHoldem && (
                 <div className="board">
@@ -246,7 +280,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
                     : <div key={k} className="card-slot" />)}
                 </div>
               )}
-              {hand && <div className="pot"><ChipStack amount={hand.pot || 0} label={false} /><span>Pot <b>{fmt(hand.pot)}</b></span></div>}
+              {hand && (hand.pot > 0 || !isHoldem) && <div className="pot" key={`pot${view.handNo}`}><ChipStack amount={hand.pot || 0} label={false} className="big" /><span><small>Pot</small><b>{fmt(hand.pot)}</b></span></div>}
               {hand && !isHoldem && <div className="stake">Stake {fmt(hand.stake)} · Chaal {fmt(hand.stake * 2)}</div>}
               {!hand && view.phase === 'waiting' && (
                 <div className="waiting">{view.seats.filter(Boolean).length < 2 ? 'Waiting for players…' : 'Next hand is starting…'}</div>
@@ -261,11 +295,15 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
               {hand?.pendingSideShow && <div className="sideshow-note">Side show: {view.seats[hand.pendingSideShow.fromSeat]?.name.replace(' (bot)', '')} ↔ {view.seats[hand.pendingSideShow.toSeat]?.name.replace(' (bot)', '')}</div>}
             </div>
             {isHoldem && view.seats.map((s, i) => (s && s.bet > 0 ? (
-              <div key={`b${i}`} className="bet" style={{ left: `${positions[i].bx}%`, top: `${positions[i].by}%` }}><ChipStack amount={s.bet} /></div>
+              <div key={`b${i}-${view.handNo}-${hand?.street}`} className="bet" style={{ left: `${positions[i].bx}%`, top: `${positions[i].by}%`, '--fx': positions[i].x - positions[i].bx, '--fy': positions[i].y - positions[i].by } as React.CSSProperties}><ChipStack amount={s.bet} /></div>
             ) : null))}
+            {view.result && view.result.winners.map((w) => {
+              const p = positions[w.seat];
+              return p ? <div key={`win${view.handNo}-${w.seat}`} className="win-fly" style={{ '--tx': -p.dx, '--ty': -p.dy } as React.CSSProperties}><ChipStack amount={w.amount} label={false} /></div> : null;
+            })}
             {view.seats.map(renderSeat)}
           </div>
-        </div>
+        </div></div>
       </div>
 
       <div className="dock">
@@ -282,7 +320,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
               {me?.inHand && view.you.canSee && (
                 <button className="see-btn" onClick={() => act('tp:see', {}, sfx.card)}><Icon name="eye" /> See cards</button>
               )}
-              {me?.inHand && !isHoldem && me.seen && myCards && <div className="my-hand-name">{me.handName ?? ''}</div>}
+              {(me?.handName || myHandLabel) && <div className="my-hand-name">{me?.handName ?? myHandLabel}</div>}
             </div>
 
             <div className="actions">
@@ -305,6 +343,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
                         <button onClick={() => holdemPreset(1)}>Pot</button>
                         <button onClick={() => setRaise(hl.maxRaiseTo)}>All-in</button>
                       </div>
+                      <div className="raise-amount"><span className="coin" />{fmt(raise)}</div>
                       <input type="range" min={hl.minRaiseTo} max={hl.maxRaiseTo} step={Math.max(1, Math.floor((view.settings.bigBlind ?? 2) / 2))} value={raise}
                         onChange={(e) => setRaise(Number(e.target.value))} />
                     </div>
@@ -343,14 +382,19 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
             </div>
 
             <div className="me-menu">
-              <button className="btn small ghost" onClick={() => act('table:sitout', { out: !view.you.sittingOut })}>{view.you.sittingOut ? 'Sit in' : 'Sit out'}</button>
-              <button className="btn small ghost" onClick={() => me && setTopUp(Math.max(1, Math.min(view.settings.maxBuyIn - me.stack - view.you.pendingTopUp, view.settings.minBuyIn)))} disabled={!me || me.stack + view.you.pendingTopUp >= view.settings.maxBuyIn}>Top up</button>
-              <button className={`btn small ghost ${view.you.autoTopUp ? 'on' : ''}`} title="Buy back in to your buy-in when you run low" onClick={() => act('table:autotopup', { on: !view.you.autoTopUp })}>Auto top-up {view.you.autoTopUp ? 'on' : 'off'}</button>
-              <button className="btn small ghost danger" onClick={async () => {
-                await act('table:leave');
-                if (!(me?.inHand && !me.folded)) toast('Your chips are back in your wallet', 'ok');
-                else toast('You’ll leave when this hand ends', 'info');
-              }}>Stand up</button>
+              <button className="icon-btn" title="Seat options" onClick={() => setMenuOpen(!menuOpen)}><Icon name="dots" /></button>
+              {menuOpen && (
+                <div className="menu-pop" onClick={() => setMenuOpen(false)}>
+                  <button onClick={() => act('table:sitout', { out: !view.you.sittingOut })}>{view.you.sittingOut ? 'Sit back in' : 'Sit out next hand'}</button>
+                  <button onClick={() => me && setTopUp(Math.max(1, Math.min(view.settings.maxBuyIn - me.stack - view.you.pendingTopUp, view.settings.minBuyIn)))} disabled={!me || me.stack + view.you.pendingTopUp >= view.settings.maxBuyIn}>Top up chips</button>
+                  <button onClick={() => act('table:autotopup', { on: !view.you.autoTopUp })}>Auto top-up: {view.you.autoTopUp ? 'on' : 'off'}</button>
+                  <button className="danger" onClick={async () => {
+                    await act('table:leave');
+                    if (!(me?.inHand && !me.folded)) toast('Your chips are back in your wallet', 'ok');
+                    else toast('You’ll leave when this hand ends', 'info');
+                  }}>Stand up</button>
+                </div>
+              )}
             </div>
           </div>
         )}

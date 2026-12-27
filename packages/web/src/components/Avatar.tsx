@@ -12,9 +12,10 @@ export function Avatar({ avatar, size = 64, video, mirrored, ring, urgent }: Pro
   const hasVideo = !!video && video.getVideoTracks().some((t) => t.readyState === 'live');
   const r = size / 2 + 4; const c = 2 * Math.PI * r;
   return (
-    <div className="avatar" style={{ width: size, height: size, background: AVATAR_BG[avatar % 12] }}>
+    <div className={`avatar ${hasVideo ? 'has-video' : ''}`} style={{ width: hasVideo ? size * 1.5 : size, height: hasVideo ? size * 1.15 : size, background: AVATAR_BG[avatar % 12] }}>
       {hasVideo ? <video ref={v} autoPlay playsInline muted className={mirrored ? 'mirror' : ''} /> : <span style={{ fontSize: size * 0.52 }}>{AVATARS[avatar % 12]}</span>}
-      {ring != null && (
+      {ring != null && hasVideo && <div className={`vring ${urgent ? 'urgent' : ''}`}><i style={{ width: `${Math.max(0, Math.min(1, ring)) * 100}%` }} /></div>}
+      {ring != null && !hasVideo && (
         <svg className={`ring ${urgent ? 'urgent' : ''}`} width={size + 12} height={size + 12} viewBox={`0 0 ${size + 12} ${size + 12}`}>
           <circle cx={size / 2 + 6} cy={size / 2 + 6} r={r} className="ring-track" />
           <circle cx={size / 2 + 6} cy={size / 2 + 6} r={r} className="ring-bar" strokeDasharray={c} strokeDashoffset={c * (1 - Math.max(0, Math.min(1, ring)))} />
