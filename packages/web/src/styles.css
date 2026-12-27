@@ -387,3 +387,44 @@ input[type=range] { width: 100%; accent-color: var(--gold); }
 .toast.ok { background: #173b2d; border-color: rgba(43, 182, 115, 0.5); }
 .conn-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 70; background: #7a4b00; color: #ffe3a6; text-align: center; padding: 6px; font-size: 0.85rem; font-weight: 600; }
 .icon { display: block; }
+
+/* ---------- phone portrait: the table fills the space it has ---------- */
+.portrait .felt.tall { width: 100cqw; height: 100cqh; aspect-ratio: auto; }
+.portrait .felt-wrap { padding: 34px 14px 26px; }
+.portrait .felt-inner { box-shadow: 0 0 0 9px #4a2b16, 0 0 0 11px #c99a4a, 0 0 0 13px #2a170b, 0 20px 50px rgba(0, 0, 0, 0.6), inset 0 8px 40px rgba(0, 0, 0, 0.55); }
+.portrait .felt-inner::before { inset: -5px; }
+.portrait .plate { min-width: 70px; padding: 10px 6px 3px; margin-top: -9px; border-radius: 10px; }
+.portrait .plate-name { max-width: 76px; font-size: 0.68rem; }
+.portrait .plate-stack { font-size: 0.72rem; }
+.portrait .plate-status { font-size: 0.5rem; }
+.portrait .bot-tag { display: none; }
+.portrait .seat-cards { height: 26px; }
+.portrait .seat-cards .card-xs { width: 20px; height: 28px; margin: 0 -5px; }
+.portrait .seat-cards.shown .card-sm { width: 28px; height: 39px; font-size: 10px; }
+.portrait .bubble { font-size: 0.62rem; top: -18px; padding: 0.2em 0.6em; }
+.portrait .dealer { width: 18px; height: 18px; font-size: 0.6rem; left: -8px; }
+.portrait .blind-chip { font-size: 0.5rem; left: -10px; }
+.portrait .timer { min-width: 20px; height: 20px; font-size: 0.65rem; right: -16px; }
+.portrait .in-pot, .portrait .hand-name { font-size: 0.6rem; }
+.portrait .seat.empty { width: 46px; height: 46px; font-size: 0.58rem; }
+.portrait .seat.ghost { width: 26px; height: 26px; }
+.portrait .pot { padding: 0.25em 0.8em 0.25em 0.4em; } .portrait .pot b { font-size: 1rem; }
+.portrait .chipstack.big .chips { width: 20px; height: 28px; } .portrait .chipstack.big .chip { width: 20px; height: 20px; }
+.portrait .felt-logo b { font-size: 6cqw; }
+.portrait .board .card-md, .portrait .card-slot { width: 10cqw; height: 14cqw; font-size: 3.8cqw; }
+/* dock: cards and menu on one short row, actions under it */
+.portrait .dock { padding: 4px 10px max(8px, env(safe-area-inset-bottom)); }
+.portrait .dock-row { grid-template-columns: 1fr auto; grid-template-areas: 'cards menu' 'actions actions'; gap: 6px; }
+.portrait .my-cards { padding: 0 0 14px 40px; min-height: 0; }
+.portrait .my-cards .card-lg { width: 44px; height: 62px; font-size: 15px; }
+.portrait .my-cards .card { margin: 0 -5px; }
+.portrait .my-hand-name { font-size: 0.66rem; }
+.portrait .see-btn { bottom: 18px; padding: 0.45em 0.9em; font-size: 0.85rem; }
+.portrait .actions { min-height: 0; gap: 6px; }
+.portrait .btn.act { padding: 0.75em 0.4em; font-size: 0.9rem; border-radius: 12px; box-shadow: 0 4px 0 rgba(0, 0, 0, 0.35); }
+.portrait .raise-row { position: relative; padding: 8px 36px 8px 10px; }
+.raise-close { position: absolute; right: 6px; top: 6px; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: rgba(255, 255, 255, 0.08); }
+.raise-close .icon { width: 16px; height: 16px; }
+.portrait .table-top { padding-bottom: 2px; } .portrait .top-actions .icon-btn { width: 34px; height: 34px; }
+.compact .felt-logo { display: none; }
+.compact .felt-wrap { padding-top: 26px; }

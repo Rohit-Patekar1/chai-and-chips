@@ -53,10 +53,12 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const [raise, setRaise] = useState(0);
   const [busy, setBusy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [raiseOpen, setRaiseOpen] = useState(false);
   const [muted, setMutedState] = useState(isMuted());
   const [, force] = useState(0);
   const { toasts, toast } = useToasts();
   const landscape = useLandscape();
+  const compact = !landscape && window.innerHeight < 760;
   const callRef = useRef<TableCall | null>(null);
   const lastTurn = useRef('');
   const lastHand = useRef(0);
@@ -91,6 +93,8 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
     if (msgs > lastChat.current && !chatOpen && lastChat.current) setUnread((u) => u + msgs - lastChat.current);
     lastChat.current = msgs;
   }, [view, myTurn, chatOpen]);
+
+  useEffect(() => { setRaiseOpen(false); }, [view?.handNo, view?.hand?.deadline]);
 
   // Default raise size when it becomes your turn.
   useEffect(() => {
@@ -197,7 +201,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
         {!p.top && cards}
         <div className="pod">
           <div className="seat-avatar">
-            <Avatar avatar={s.avatar} size={landscape ? 60 : 50} video={video} mirrored={isMe} ring={ring} urgent={ring !== null && ring < 0.3} />
+            <Avatar avatar={s.avatar} size={landscape ? 60 : compact ? 36 : 44} video={video} mirrored={isMe} ring={ring} urgent={ring !== null && ring < 0.3} />
             {left !== null && <span className={`timer ${ring! < 0.3 ? 'urgent' : ''}`}>{Math.ceil(left / 1000)}</span>}
             {s.isDealer && <span className="dealer" title="Dealer">D</span>}
             {isHoldem && (s.isSB || s.isBB) && <span className="blind-chip">{s.isSB ? 'SB' : 'BB'}</span>}
@@ -244,7 +248,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   };
 
   return (
-    <div className={`table-screen game-${view.game}`}>
+    <div className={`table-screen game-${view.game} ${compact ? 'compact' : ''} ${landscape ? '' : 'portrait'}`}>
       <header className="table-top">
         <button className="icon-btn" onClick={onExit} title="Back to lobby"><Icon name="back" /></button>
         <div className="table-title">
@@ -334,8 +338,9 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
 
               {hl && (
                 <div className="holdem-actions">
-                  {hl.raise && (
+                  {hl.raise && (landscape || raiseOpen) && (
                     <div className="raise-row">
+                      {!landscape && <button className="raise-close" onClick={() => setRaiseOpen(false)} aria-label="Close raise"><Icon name="close" /></button>}
                       <div className="presets">
                         <button onClick={() => setRaise(hl.minRaiseTo)}>Min</button>
                         <button onClick={() => holdemPreset(0.5)}>½ Pot</button>
@@ -354,8 +359,8 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
                       ? <button className="btn act check" disabled={busy} onClick={() => act('holdem:act', { type: 'check' })}>Check</button>
                       : <button className="btn act call" disabled={busy} onClick={() => act('holdem:act', { type: 'call' }, sfx.chip)}>Call {fmt(hl.callAmount)}</button>}
                     {hl.raise && (
-                      <button className="btn act raise" disabled={busy} onClick={() => act('holdem:act', raise >= hl.maxRaiseTo ? { type: 'allin' } : { type: 'raise', amount: raise }, sfx.chip)}>
-                        {raise >= hl.maxRaiseTo ? `All-in ${fmt(hl.maxRaiseTo)}` : `${(hand?.currentBet ?? 0) === 0 ? 'Bet' : 'Raise to'} ${fmt(raise)}`}
+                      <button className="btn act raise" disabled={busy} onClick={() => (!landscape && !raiseOpen) ? setRaiseOpen(true) : act('holdem:act', raise >= hl.maxRaiseTo ? { type: 'allin' } : { type: 'raise', amount: raise }, sfx.chip)}>
+                        {!landscape && !raiseOpen ? ((hand?.currentBet ?? 0) === 0 ? 'Bet…' : 'Raise…') : raise >= hl.maxRaiseTo ? `All-in ${fmt(hl.maxRaiseTo)}` : `${(hand?.currentBet ?? 0) === 0 ? 'Bet' : 'Raise to'} ${fmt(raise)}`}
                       </button>
                     )}
                   </div>
