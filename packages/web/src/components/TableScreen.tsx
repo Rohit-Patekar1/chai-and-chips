@@ -1,0 +1,425 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TableView, SeatView, User } from '../types';
+import type { Transport, OnlineTransport } from '../transport';
+import { TableCall } from '../rtc';
+import { Card } from './Card';
+import { Avatar, PeerAudio } from './Avatar';
+import { ChipStack } from './Chips';
+import { fmt, short, ACTION_LABEL, GAME_NAME } from '../format';
+import { sfx, isMuted, setMuted } from '../sound';
+import { Modal, useToasts, Icon } from './ui';
+
+interface Props { transport: Transport; user: User; tableId: string; wallet: number | null; onExit: () => void }
+
+function useNow(active: boolean, every = 100) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!active) return; const t = setInterval(() => setNow(Date.now()), every); return () => clearInterval(t); }, [active, every]);
+  return now;
+}
+
+function useLandscape() {
+  const q = '(min-aspect-ratio: 1/1)';
+  const [l, setL] = useState(() => window.matchMedia(q).matches);
+  useEffect(() => { const m = window.matchMedia(q); const f = () => setL(m.matches); m.addEventListener('change', f); return () => m.removeEventListener('change', f); }, []);
+  return l;
+}
+
+/** Seat positions around the oval, with your seat always at the bottom. */
+function seatPositions(n: number, mySeat: number | null, landscape: boolean) {
+  const rx = landscape ? 45 : 40; const ry = landscape ? 41 : 44;
+  return Array.from({ length: n }, (_, seat) => {
+    const d = (seat - (mySeat ?? 0) + n) % n;
+    const a = Math.PI / 2 + (d * 2 * Math.PI) / n;
+    return {
+      x: 50 + rx * Math.cos(a), y: 50 + ry * Math.sin(a),
+      bx: 50 + rx * 0.58 * Math.cos(a), by: 50 + ry * 0.52 * Math.sin(a),
+    };
+  });
+}
+
+export function TableScreen({ transport, user, tableId, wallet, onExit }: Props) {
+  const [view, setView] = useState<TableView | null>(null);
+  const [offset, setOffset] = useState(0);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [unread, setUnread] = useState(0);
+  const [buyIn, setBuyIn] = useState<{ seat: number; amount: number } | null>(null);
+  const [topUp, setTopUp] = useState<number | null>(null);
+  const [raise, setRaise] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [muted, setMutedState] = useState(isMuted());
+  const [, force] = useState(0);
+  const { toasts, toast } = useToasts();
+  const landscape = useLandscape();
+  const callRef = useRef<TableCall | null>(null);
+  const lastTurn = useRef('');
+  const lastHand = useRef(0);
+  const lastChat = useRef(0);
+  const online = transport.kind === 'online';
+
+  // Subscribe to this table's state.
+  useEffect(() => {
+    const off = transport.on('table:state', (v: TableView) => {
+      if (v.id !== tableId) return;
+      setOffset(v.serverNow - Date.now());
+      setView(v);
+    });
+    const watch = () => transport.emit('table:watch', { tableId }).catch((e) => toast(e.message, 'error'));
+    const off2 = transport.on('reconnected', watch);
+    watch();
+    return () => { off(); off2(); transport.emit('table:unwatch').catch(() => undefined); callRef.current?.leave(); };
+  }, [transport, tableId, toast]);
+
+  const me = view && view.you.seat !== null ? view.seats[view.you.seat] : null;
+  const myTurn = !!view && (!!view.you.holdem || !!view.you.teenpatti);
+
+  // Sounds and small reactions to new state.
+  useEffect(() => {
+    if (!view) return;
+    const key = myTurn ? `${view.handNo}:${view.hand?.deadline}` : '';
+    if (myTurn && key !== lastTurn.current) { sfx.turn(); if (navigator.vibrate) navigator.vibrate(60); }
+    lastTurn.current = key;
+    if (view.handNo !== lastHand.current && view.phase === 'playing') { sfx.card(); lastHand.current = view.handNo; }
+    if (view.result && view.result.winners.some((w) => w.seat === view.you.seat) && lastHand.current !== -view.handNo) { sfx.win(); lastHand.current = -view.handNo; }
+    const msgs = view.chat.filter((m) => !m.system).length;
+    if (msgs > lastChat.current && !chatOpen && lastChat.current) setUnread((u) => u + msgs - lastChat.current);
+    lastChat.current = msgs;
+  }, [view, myTurn, chatOpen]);
+
+  // Default raise size when it becomes your turn.
+  useEffect(() => {
+    const l = view?.you.holdem;
+    if (l?.raise) setRaise((r) => (r >= l.minRaiseTo && r <= l.maxRaiseTo ? r : l.minRaiseTo));
+  }, [view?.you.holdem?.minRaiseTo, view?.you.holdem?.maxRaiseTo]);
+
+  const ticking = !!view?.hand?.deadline;
+  const now = useNow(ticking) + offset;
+
+  const act = useCallback(async (ev: string, payload: Record<string, unknown> = {}, sound?: () => void) => {
+    if (busy) return;
+    setBusy(true);
+    try { await transport.emit(ev, { tableId, ...payload }); sound?.(); }
+    catch (e: any) { toast(e.message, 'error'); }
+    finally { setBusy(false); }
+  }, [busy, transport, tableId, toast]);
+
+  // --- voice and video ---
+  const call = callRef.current;
+  const ensureCall = () => {
+    if (!online) { toast('Voice and video work in online games', 'info'); return null; }
+    if (!callRef.current) callRef.current = new TableCall(transport as OnlineTransport, tableId, () => force((x) => x + 1));
+    return callRef.current;
+  };
+  const toggleMic = async () => {
+    const c = ensureCall(); if (!c) return;
+    try {
+      if (!c.joined) await c.join({ mic: true, cam: false });
+      else if (c.mic) c.disableMic(); else await c.enableMic();
+    } catch (e: any) { toast(e.message, 'error'); }
+    if (c.error) toast(c.error, 'error');
+    force((x) => x + 1);
+  };
+  const toggleCam = async () => {
+    const c = ensureCall(); if (!c) return;
+    try {
+      if (!c.joined) await c.join({ mic: false, cam: true });
+      else if (c.cam) c.disableCam(); else await c.enableCam();
+    } catch (e: any) { toast(e.message, 'error'); }
+    if (c.error) toast(c.error, 'error');
+    force((x) => x + 1);
+  };
+  const leaveCall = () => { callRef.current?.leave(); force((x) => x + 1); };
+
+  const positions = useMemo(() => seatPositions(view?.settings.maxSeats ?? 6, view?.you.seat ?? null, landscape), [view?.settings.maxSeats, view?.you.seat, landscape]);
+
+  if (!view) return <div className="table-screen loading"><div className="spinner" /><p>Opening the table…</p></div>;
+
+  const isHoldem = view.game === 'holdem';
+  const hand = view.hand;
+  const winners = new Set(view.result?.winners.map((w) => w.seat) ?? []);
+  const stakes = isHoldem ? `Blinds ${fmt(view.settings.smallBlind)}/${fmt(view.settings.bigBlind)}` : `Boot ${fmt(view.settings.boot)} · Pot limit ${short(view.settings.potLimit!)}`;
+  const seatedAnywhere = view.you.seat !== null;
+
+  const openSeat = (seat: number) => {
+    if (seatedAnywhere) return;
+    const max = Math.min(view.settings.maxBuyIn, wallet ?? view.settings.maxBuyIn);
+    if (wallet !== null && wallet < view.settings.minBuyIn) { toast(`You need ${fmt(view.settings.minBuyIn)} chips to sit here`, 'error'); return; }
+    const preferred = isHoldem ? view.settings.bigBlind! * 100 : view.settings.minBuyIn * 2;
+    setBuyIn({ seat, amount: Math.max(view.settings.minBuyIn, Math.min(max, preferred)) });
+  };
+
+  const peerOf = (s: SeatView) => (s.userId && call ? call.peers.get(s.userId) : undefined);
+
+  const renderSeat = (s: SeatView | null, i: number) => {
+    const p = positions[i];
+    if (!s) {
+      return (
+        <button key={`e${i}`} className={`seat empty ${seatedAnywhere ? 'locked' : ''}`} style={{ left: `${p.x}%`, top: `${p.y}%` }} onClick={() => openSeat(i)} disabled={seatedAnywhere}>
+          {seatedAnywhere ? <span className="empty-dot" /> : <><Icon name="plus" /><span>Sit</span></>}
+        </button>
+      );
+    }
+    const isMe = i === view.you.seat;
+    const peer = peerOf(s);
+    const video = isMe ? (call?.cam ? call.local : null) : peer?.cam ? peer.stream : null;
+    const ring = s.isTurn && hand?.deadline ? (hand.deadline - now) / (hand.turnMs || 1) : null;
+    const showCards = !isMe && (s.inHand || s.cards);
+    const last = s.lastAction;
+    return (
+      <div key={`s${i}`} className={`seat ${s.isTurn ? 'turn' : ''} ${s.folded ? 'folded' : ''} ${winners.has(i) ? 'winner' : ''} ${isMe ? 'me' : ''}`} style={{ left: `${p.x}%`, top: `${p.y}%` }}>
+        {last && view.phase === 'playing' && Date.now() + offset - last.at < 5000 && (
+          <div className={`bubble a-${last.type}`} key={last.at}>{ACTION_LABEL[last.type] ?? last.type}{last.amount ? ` ${short(last.amount)}` : ''}</div>
+        )}
+        <div className="seat-avatar">
+          <Avatar avatar={s.avatar} size={landscape ? 58 : 52} video={video} mirrored={isMe} ring={ring} urgent={ring !== null && ring < 0.3} />
+          {s.isDealer && <span className="dealer">D</span>}
+          {peer && (
+            <button className={`peer-mic ${peer.mic ? 'on' : ''} ${peer.mutedByMe ? 'muted' : ''}`} title={peer.mutedByMe ? `Unmute ${s.name}` : `Mute ${s.name}`}
+              onClick={() => call!.setPeerMuted(peer.userId, !peer.mutedByMe)}>
+              <Icon name={peer.mutedByMe || !peer.mic ? 'micoff' : 'mic'} />
+            </button>
+          )}
+          {isMe && call?.joined && <span className={`peer-mic self ${call.mic ? 'on' : ''}`}><Icon name={call.mic ? 'mic' : 'micoff'} /></span>}
+        </div>
+        <div className="plate">
+          <div className="plate-name">{s.isBot && <span className="bot-tag">BOT</span>}{isMe ? 'You' : s.name.replace(' (bot)', '')}</div>
+          <div className="plate-stack">{s.allIn ? <b className="allin">ALL-IN</b> : <><span className="coin" />{fmt(s.stack)}</>}</div>
+        </div>
+        {!isHoldem && s.inHand && !s.folded && <span className={`tag ${s.seen ? 'seen' : 'blind'}`}>{s.seen ? 'Seen' : 'Blind'}</span>}
+        {s.sittingOut && <span className="tag out">Sitting out</span>}
+        {!s.connected && <span className="tag away">Away</span>}
+        {s.leaving && <span className="tag out">Leaving</span>}
+        {showCards && (
+          <div className={`seat-cards n${s.cardCount || (s.cards?.length ?? 0)}`}>
+            {(s.cards ?? Array(s.cardCount).fill(null)).map((c, k) => <Card key={k} card={c} size="xs" dim={s.folded} delay={k * 60} />)}
+          </div>
+        )}
+        {s.handName && <div className="hand-name">{s.handName}</div>}
+        {peer && <PeerAudio stream={peer.stream} muted={peer.mutedByMe} />}
+      </div>
+    );
+  };
+
+  // ----- action dock -----
+  const hl = view.you.holdem; const tl = view.you.teenpatti;
+  const potForSizing = hand ? hand.pot + view.seats.reduce((x, s) => x + (s?.bet ?? 0), 0) : 0;
+  const myCards = me?.cards ?? null;
+
+  const holdemPreset = (f: number) => {
+    if (!hl) return;
+    const callAmt = hl.callAmount;
+    const target = (hand?.currentBet ?? 0) + Math.round((potForSizing + callAmt) * f);
+    setRaise(Math.max(hl.minRaiseTo, Math.min(hl.maxRaiseTo, target)));
+  };
+
+  return (
+    <div className={`table-screen game-${view.game}`}>
+      <header className="table-top">
+        <button className="icon-btn" onClick={onExit} title="Back to lobby"><Icon name="back" /></button>
+        <div className="table-title">
+          <b>{view.name}</b>
+          <span>{GAME_NAME[view.game]} · {stakes}</span>
+        </div>
+        {view.code && (
+          <button className="code-pill" title="Copy invite link" onClick={() => {
+            const link = `${location.origin}${location.pathname}#/join/${view.code}`;
+            navigator.clipboard?.writeText(link).then(() => toast('Invite link copied', 'ok'), () => toast(`Code: ${view.code}`, 'info'));
+          }}><Icon name="link" /> {view.code}</button>
+        )}
+        <div className="top-actions">
+          <button className={`icon-btn ${call?.mic ? 'active' : ''}`} onClick={toggleMic} title={call?.mic ? 'Mute your mic' : 'Turn on your mic'}><Icon name={call?.mic ? 'mic' : 'micoff'} /></button>
+          <button className={`icon-btn ${call?.cam ? 'active' : ''}`} onClick={toggleCam} title={call?.cam ? 'Turn off camera' : 'Turn on camera'}><Icon name={call?.cam ? 'cam' : 'camoff'} /></button>
+          {call?.joined && <button className="icon-btn danger" onClick={leaveCall} title="Leave voice and video"><Icon name="hangup" /></button>}
+          <button className="icon-btn" onClick={() => { setMuted(!muted); setMutedState(!muted); }} title={muted ? 'Sounds on' : 'Sounds off'}><Icon name={muted ? 'soundoff' : 'sound'} /></button>
+          <button className="icon-btn chat-btn" onClick={() => { setChatOpen(!chatOpen); setUnread(0); }} title="Chat"><Icon name="chat" />{unread > 0 && <i className="badge">{unread}</i>}</button>
+        </div>
+      </header>
+
+      <div className="felt-wrap">
+        <div className={`felt ${landscape ? 'wide' : 'tall'}`}>
+          <div className="felt-inner">
+            <div className="felt-logo">Chai &amp; Chips</div>
+            <div className="center">
+              {hand && isHoldem && (
+                <div className="board">
+                  {Array.from({ length: 5 }, (_, k) => hand.board[k]
+                    ? <Card key={k} card={hand.board[k]} size="md" delay={(k < 3 ? k : 0) * 90} glow={false} />
+                    : <div key={k} className="card-slot" />)}
+                </div>
+              )}
+              {hand && <div className="pot"><ChipStack amount={hand.pot || 0} label={false} /><span>Pot <b>{fmt(hand.pot)}</b></span></div>}
+              {hand && !isHoldem && <div className="stake">Stake {fmt(hand.stake)} · Chaal {fmt(hand.stake * 2)}</div>}
+              {!hand && view.phase === 'waiting' && (
+                <div className="waiting">{view.seats.filter(Boolean).length < 2 ? 'Waiting for players…' : 'Next hand is starting…'}</div>
+              )}
+              {view.result && (
+                <div className="result">
+                  {view.result.winners.map((w) => (
+                    <div key={w.seat}><b>{w.seat === view.you.seat ? 'You' : w.name.replace(' (bot)', '')}</b> won <b className="gold">{fmt(w.amount)}</b>{w.handName ? <> with <b>{w.handName}</b></> : null}</div>
+                  ))}
+                </div>
+              )}
+              {hand?.pendingSideShow && <div className="sideshow-note">Side show: {view.seats[hand.pendingSideShow.fromSeat]?.name.replace(' (bot)', '')} ↔ {view.seats[hand.pendingSideShow.toSeat]?.name.replace(' (bot)', '')}</div>}
+            </div>
+            {isHoldem && view.seats.map((s, i) => (s && s.bet > 0 ? (
+              <div key={`b${i}`} className="bet" style={{ left: `${positions[i].bx}%`, top: `${positions[i].by}%` }}><ChipStack amount={s.bet} /></div>
+            ) : null))}
+            {view.seats.map(renderSeat)}
+          </div>
+        </div>
+      </div>
+
+      <div className="dock">
+        {!seatedAnywhere && (
+          <div className="dock-msg">
+            <span>Pick an empty seat to join the game.</span>
+            {wallet !== null && <span className="muted">Wallet <span className="coin" />{fmt(wallet)}</span>}
+          </div>
+        )}
+        {seatedAnywhere && (
+          <div className="dock-row">
+            <div className={`my-cards ${me?.folded ? 'folded' : ''}`}>
+              {me?.inHand && (myCards ?? Array(me.cardCount).fill(null)).map((c, k) => <Card key={`${view.handNo}-${k}-${c ?? 'b'}`} card={c} size="lg" delay={k * 80} />)}
+              {me?.inHand && view.you.canSee && (
+                <button className="see-btn" onClick={() => act('tp:see', {}, sfx.card)}><Icon name="eye" /> See cards</button>
+              )}
+              {me?.inHand && !isHoldem && me.seen && myCards && <div className="my-hand-name">{me.handName ?? ''}</div>}
+            </div>
+
+            <div className="actions">
+              {view.you.sittingOut && !me?.inHand && (
+                <div className="action-msg">
+                  <span>You are sitting out.</span>
+                  {me && me.stack < view.settings.minStack && <button className="btn gold" onClick={() => setTopUp(Math.min(view.settings.maxBuyIn - me.stack, Math.max(view.settings.minBuyIn - me.stack, 1)))}>Top up</button>}
+                  <button className="btn" onClick={() => act('table:sitout', { out: false })}>I’m back</button>
+                </div>
+              )}
+
+              {hl && (
+                <div className="holdem-actions">
+                  {hl.raise && (
+                    <div className="raise-row">
+                      <div className="presets">
+                        <button onClick={() => setRaise(hl.minRaiseTo)}>Min</button>
+                        <button onClick={() => holdemPreset(0.5)}>½ Pot</button>
+                        <button onClick={() => holdemPreset(0.75)}>¾ Pot</button>
+                        <button onClick={() => holdemPreset(1)}>Pot</button>
+                        <button onClick={() => setRaise(hl.maxRaiseTo)}>All-in</button>
+                      </div>
+                      <input type="range" min={hl.minRaiseTo} max={hl.maxRaiseTo} step={Math.max(1, Math.floor((view.settings.bigBlind ?? 2) / 2))} value={raise}
+                        onChange={(e) => setRaise(Number(e.target.value))} />
+                    </div>
+                  )}
+                  <div className="btn-row">
+                    <button className="btn act fold" disabled={busy} onClick={() => act('holdem:act', { type: 'fold' }, sfx.fold)}>Fold</button>
+                    {hl.check
+                      ? <button className="btn act check" disabled={busy} onClick={() => act('holdem:act', { type: 'check' })}>Check</button>
+                      : <button className="btn act call" disabled={busy} onClick={() => act('holdem:act', { type: 'call' }, sfx.chip)}>Call {fmt(hl.callAmount)}</button>}
+                    {hl.raise && (
+                      <button className="btn act raise" disabled={busy} onClick={() => act('holdem:act', raise >= hl.maxRaiseTo ? { type: 'allin' } : { type: 'raise', amount: raise }, sfx.chip)}>
+                        {raise >= hl.maxRaiseTo ? `All-in ${fmt(hl.maxRaiseTo)}` : `${(hand?.currentBet ?? 0) === 0 ? 'Bet' : 'Raise to'} ${fmt(raise)}`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {tl && (
+                <div className="btn-row tp-actions">
+                  <button className="btn act fold" disabled={busy} onClick={() => act('tp:act', { type: 'pack' }, sfx.fold)}>Pack</button>
+                  <button className="btn act call" disabled={busy} onClick={() => act('tp:act', { type: 'chaal' }, sfx.chip)}>{me?.seen ? 'Chaal' : 'Blind'} {fmt(tl.chaalAmount)}</button>
+                  {tl.raise && <button className="btn act raise" disabled={busy} onClick={() => act('tp:act', { type: 'raise' }, sfx.chip)}>{me?.seen ? 'Raise' : 'Blind'} {fmt(tl.raiseAmount)}</button>}
+                  {tl.show && <button className="btn act show" disabled={busy} onClick={() => act('tp:act', { type: 'show' }, sfx.chip)}>Show {fmt(tl.showAmount)}</button>}
+                  {tl.sideshow && <button className="btn act side" disabled={busy} onClick={() => act('tp:act', { type: 'sideshow' }, sfx.chip)}>Side show {fmt(tl.sideshowAmount)}</button>}
+                </div>
+              )}
+
+              {!myTurn && me?.inHand && !me.folded && hand?.toActSeat != null && (
+                <div className="action-msg muted">
+                  {hand.pendingSideShow ? 'Waiting for the side show answer…' : `Waiting for ${view.seats[hand.toActSeat]?.name.replace(' (bot)', '') ?? '…'}`}
+                </div>
+              )}
+              {!myTurn && me?.folded && hand && <div className="action-msg muted">{isHoldem ? 'You folded.' : 'You packed.'} Next hand soon.</div>}
+              {!hand && !view.you.sittingOut && seatedAnywhere && view.phase !== 'result' && <div className="action-msg muted">Waiting for the next hand…</div>}
+            </div>
+
+            <div className="me-menu">
+              <button className="btn small ghost" onClick={() => act('table:sitout', { out: !view.you.sittingOut })}>{view.you.sittingOut ? 'Sit in' : 'Sit out'}</button>
+              <button className="btn small ghost" onClick={() => me && setTopUp(Math.max(1, Math.min(view.settings.maxBuyIn - me.stack - view.you.pendingTopUp, view.settings.minBuyIn)))} disabled={!me || me.stack + view.you.pendingTopUp >= view.settings.maxBuyIn}>Top up</button>
+              <button className={`btn small ghost ${view.you.autoTopUp ? 'on' : ''}`} title="Buy back in to your buy-in when you run low" onClick={() => act('table:autotopup', { on: !view.you.autoTopUp })}>Auto top-up {view.you.autoTopUp ? 'on' : 'off'}</button>
+              <button className="btn small ghost danger" onClick={async () => {
+                await act('table:leave');
+                if (!(me?.inHand && !me.folded)) toast('Your chips are back in your wallet', 'ok');
+                else toast('You’ll leave when this hand ends', 'info');
+              }}>Stand up</button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {chatOpen && (
+        <Chat view={view} onClose={() => setChatOpen(false)} onSend={(text) => act('chat:send', { text })} />
+      )}
+
+      {view.you.sideShowAsk && hand?.deadline && (
+        <Modal title="Side show?" onClose={() => undefined}>
+          <p><b>{view.you.sideShowAsk.name.replace(' (bot)', '')}</b> wants to compare cards with you. The lower hand packs; on a tie, they pack.</p>
+          <div className="countdown"><div style={{ width: `${Math.max(0, (hand.deadline - now) / hand.turnMs) * 100}%` }} /></div>
+          <div className="btn-row">
+            <button className="btn" onClick={() => act('tp:sideshow-answer', { accept: false })}>Deny</button>
+            <button className="btn gold" onClick={() => act('tp:sideshow-answer', { accept: true })}>Accept</button>
+          </div>
+        </Modal>
+      )}
+
+      {buyIn && (
+        <Modal title={`Buy in · ${GAME_NAME[view.game]}`} onClose={() => setBuyIn(null)}>
+          <p className="muted">Take chips from your wallet to this seat. When you stand up, what’s left goes back.</p>
+          <div className="big-amount"><span className="coin" />{fmt(buyIn.amount)}</div>
+          <input type="range" min={view.settings.minBuyIn} max={Math.min(view.settings.maxBuyIn, wallet ?? view.settings.maxBuyIn)} step={isHoldem ? view.settings.bigBlind : view.settings.boot}
+            value={buyIn.amount} onChange={(e) => setBuyIn({ ...buyIn, amount: Number(e.target.value) })} />
+          <div className="range-labels"><span>{fmt(view.settings.minBuyIn)}</span><span>Wallet {fmt(wallet)}</span><span>{fmt(Math.min(view.settings.maxBuyIn, wallet ?? view.settings.maxBuyIn))}</span></div>
+          {!isHoldem && <p className="hint">Teen Patti needs at least {fmt(view.settings.minStack)} so you can always cover your bets up to the pot limit.</p>}
+          <div className="btn-row">
+            <button className="btn" onClick={() => setBuyIn(null)}>Cancel</button>
+            <button className="btn gold" onClick={async () => { const b = buyIn; setBuyIn(null); await act('table:sit', { seat: b.seat, buyIn: b.amount }, sfx.chip); }}>Sit down</button>
+          </div>
+        </Modal>
+      )}
+
+      {topUp !== null && me && (
+        <Modal title="Top up" onClose={() => setTopUp(null)}>
+          <div className="big-amount">+<span className="coin" />{fmt(topUp)}</div>
+          <input type="range" min={1} max={Math.max(1, Math.min(view.settings.maxBuyIn - me.stack - view.you.pendingTopUp, wallet ?? 0))} value={topUp} onChange={(e) => setTopUp(Number(e.target.value))} />
+          <p className="hint">{me.inHand ? 'Chips are added when this hand ends.' : 'Chips are added now.'}</p>
+          <div className="btn-row">
+            <button className="btn" onClick={() => setTopUp(null)}>Cancel</button>
+            <button className="btn gold" onClick={async () => { const a = topUp; setTopUp(null); await act('table:topup', { amount: a }, sfx.chip); }}>Add chips</button>
+          </div>
+        </Modal>
+      )}
+
+      <div className="toasts">{toasts.map((t) => <div key={t.id} className={`toast ${t.kind}`}>{t.text}</div>)}</div>
+    </div>
+  );
+}
+
+function Chat({ view, onClose, onSend }: { view: TableView; onClose: () => void; onSend: (t: string) => void }) {
+  const [text, setText] = useState('');
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => { list.current?.scrollTo(0, list.current.scrollHeight); }, [view.chat.length]);
+  return (
+    <aside className="chat">
+      <div className="chat-head"><b>Table chat</b><button className="icon-btn" onClick={onClose}><Icon name="close" /></button></div>
+      <div className="chat-list" ref={list}>
+        {view.chat.map((m, i) => m.system
+          ? <div key={i} className="chat-sys">{m.text}</div>
+          : <div key={i} className="chat-msg"><b>{m.name}</b> {m.text}</div>)}
+      </div>
+      <form className="chat-input" onSubmit={(e) => { e.preventDefault(); if (text.trim()) { onSend(text); setText(''); } }}>
+        <input value={text} maxLength={200} onChange={(e) => setText(e.target.value)} placeholder={view.you.seat === null ? 'Say hello…' : 'Message the table…'} />
+        <button className="btn gold small" type="submit">Send</button>
+      </form>
+      <div className="quick">{['Nice hand!', 'GG 🙌', 'Chai break ☕', 'Bluff? 🤔'].map((q) => <button key={q} onClick={() => onSend(q)}>{q}</button>)}</div>
+    </aside>
+  );
+}
