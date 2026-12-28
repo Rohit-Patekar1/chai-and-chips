@@ -43,6 +43,16 @@ create table if not exists hand_players (
   pot bigint not null,
   primary key (hand_id, user_id)
 );
+create table if not exists friendships (
+  user_id bigint not null references users(id),
+  friend_id bigint not null references users(id),
+  status text not null check (status in ('pending', 'accepted')),
+  created_at timestamptz not null default now(),
+  primary key (user_id, friend_id)
+);
+create index if not exists friendships_friend_idx on friendships(friend_id);
+alter table users add column if not exists last_table_id text;
+create index if not exists hands_ended_idx on hands(ended_at);
 create table if not exists table_state (
   table_id text primary key,
   version bigint not null,

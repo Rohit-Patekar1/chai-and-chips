@@ -77,6 +77,26 @@ export class TablesService implements OnModuleDestroy {
 
   whenReady() { return this.ready; }
 
+  // ---------- who is online, for friends ----------
+  private online = new Map<string, number>();
+  socketOpened(userId: string) { this.online.set(userId, (this.online.get(userId) ?? 0) + 1); }
+  socketClosed(userId: string) {
+    const n = (this.online.get(userId) ?? 1) - 1;
+    if (n > 0) this.online.set(userId, n); else this.online.delete(userId);
+  }
+  isOnline(userId: string) { return this.online.has(userId); }
+
+  /** Send one event to every open tab of a user. */
+  notify(userId: string, event: string, data: unknown) { this.server?.to(`user:${userId}`).emit(event, data); }
+
+  /** A table's public facts, or null if it has closed. */
+  tableInfo(tableId: string | null | undefined) {
+    const t = tableId ? this.tables.get(tableId) : undefined;
+    if (!t) return null;
+    const x = t.summary();
+    return { tableId: x.id, name: x.name, game: x.game, isPrivate: x.isPrivate, variant: x.variant, stakes: x.stakes, players: x.players, maxSeats: x.maxSeats };
+  }
+
   attach(server: Server) { this.server = server; }
 
   count() { return this.tables.size; }

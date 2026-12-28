@@ -6,7 +6,7 @@ import { Server, Socket } from 'socket.io';
 import { AuthService, AuthUser } from '../auth/auth.service';
 import { TablesService } from './tables.service';
 import { TableError } from './table';
-import { GameError } from '../db/store.service';
+import { GameError, StoreService } from '../db/store.service';
 
 /** wantVideo false: this person saves data and receives no video, so the others stop sending it to them. */
 interface RtcMember { userId: string; name: string; socketId: string; mic: boolean; cam: boolean; wantVideo: boolean }
@@ -28,8 +28,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   private rtc = new Map<string, Map<string, RtcMember>>();
   private watching = new Map<string, string>(); // socketId -> tableId
   private lastChat = new Map<string, number>();
+  private lastInvite = new Map<string, number>();
 
-  constructor(private readonly auth: AuthService, private readonly tables: TablesService) {}
+  constructor(private readonly auth: AuthService, private readonly tables: TablesService, private readonly store: StoreService) {}
 
   afterInit(server: Server) { this.tables.attach(server); }
 
@@ -48,6 +49,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     }
     const u = this.user(s);
     s.join(`user:${u.id}`);
+    this.tables.socketOpened(u.id);
     await this.tables.whenReady();
     if (!s.connected) return;
     const seat = this.tables.seatOf(u.id);
@@ -63,6 +65,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   async handleDisconnect(s: Socket) {
     const u = s.data.user as AuthUser | undefined;
     if (!u) return;
+    this.tables.socketClosed(u.id);
     this.leaveRtc(s);
     const watched = this.watching.get(s.id);
     this.watching.delete(s.id);
@@ -162,6 +165,31 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       if (Date.now() - last < 700) throw new TableError('Slow down a little');
       this.lastChat.set(u.id, Date.now());
       return this.tables.get(b?.tableId).chatSay(u.id, u.username, b?.text);
+    });
+  }
+
+  // ---------- friends ----------
+
+  /** Ask a friend to come to the table you have open. They get a banner with a Join button. */
+  @SubscribeMessage('friend:invite')
+  invite(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
+    return this.ack(async () => {
+      const u = this.user(s);
+      const to = String(b?.userId ?? '');
+      const tableId = this.watching.get(s.id);
+      if (!tableId) throw new TableError('Open a table first');
+      const t = this.tables.get(tableId);
+      if (!t.canSeeTable(u.id)) throw new TableError('Join the table first');
+      if (!(await this.store.areFriends(u.id, to))) throw new TableError('You can only invite friends');
+      if (!this.tables.isOnline(to)) throw new TableError('They are offline right now');
+      const key = `${u.id}>${to}`; const last = this.lastInvite.get(key) ?? 0;
+      if (Date.now() - last < 15000) throw new TableError('Invite sent. Give them a moment');
+      this.lastInvite.set(key, Date.now());
+      this.tables.notify(to, 'invite', {
+        from: { userId: u.id, username: u.username, avatar: u.avatar },
+        table: this.tables.tableInfo(tableId), code: t.s.code ?? null, at: Date.now(),
+      });
+      return { sent: true };
     });
   }
 

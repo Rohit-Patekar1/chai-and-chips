@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { TableView, SeatView, User } from '../types';
 import type { Transport, OnlineTransport } from '../transport';
 import { TableCall } from '../rtc';
+import { InvitePicker } from './Friends';
 import { Card } from './Card';
 import { Avatar, PeerAudio } from './Avatar';
 import { ChipStack } from './Chips';
@@ -62,6 +63,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const { toasts, toast } = useToasts();
   const landscape = useLandscape();
   const compact = !landscape && window.innerHeight < 760;
+  const [inviting, setInviting] = useState(false);
   const callRef = useRef<TableCall | null>(null);
   const lastTurn = useRef('');
   const lastHand = useRef(0);
@@ -271,6 +273,9 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
           <b>{view.name}</b>
           <span>{GAME_NAME[view.game]} · {stakes}</span>
         </div>
+        {online && (
+          <button className="icon-btn invite-btn" title="Invite friends" onClick={() => setInviting(true)}><Icon name="user" /><span className="hide-sm">Invite</span></button>
+        )}
         {view.code && (
           <button className="code-pill" title="Copy invite link" onClick={() => {
             const link = `${location.origin}${location.pathname}#/join/${view.code}`;
@@ -432,6 +437,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
         )}
       </div>
 
+      {inviting && <InvitePicker transport={transport} onClose={() => setInviting(false)} toast={toast} />}
       {chatOpen && (
         <Chat view={view} onClose={() => setChatOpen(false)} onSend={(text) => act('chat:send', { text })} />
       )}

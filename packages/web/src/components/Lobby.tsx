@@ -5,6 +5,7 @@ import type { Transport } from '../transport';
 import { PracticeTransport } from '../transport';
 import { api } from '../api';
 import { fmt, short, AVATARS, AVATAR_BG, GAME_NAME } from '../format';
+import { FriendsTab } from './Friends';
 import { Icon, useToasts } from './ui';
 import { Card } from './Card';
 
@@ -12,11 +13,12 @@ interface Props {
   transport: Transport; user: User; wallet: number | null;
   onOpen: (tableId: string) => void; onLogout: () => void; onWallet: (n: number) => void;
   seat: { tableId: string; name: string } | null;
+  lastTable?: { tableId: string; name: string } | null;
 }
 
-type Tab = 'tables' | 'private' | 'stats' | 'history' | 'top' | 'rules';
+type Tab = 'tables' | 'private' | 'friends' | 'stats' | 'history' | 'top' | 'rules';
 
-export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, seat }: Props) {
+export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, seat, lastTable }: Props) {
   const practice = transport.kind === 'practice';
   const [tab, setTab] = useState<Tab>('tables');
   const [tables, setTables] = useState<LobbyTable[]>([]);
@@ -69,6 +71,9 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
       {seat && (
         <button className="rejoin" onClick={() => onOpen(seat.tableId)}><Icon name="play" /> You’re seated at <b>{seat.name}</b>. Tap to go back.</button>
       )}
+      {!seat && lastTable && (
+        <button className="rejoin soft" onClick={() => onOpen(lastTable.tableId)}><Icon name="history" /> Back to <b>{lastTable.name}</b>, where you last played</button>
+      )}
 
       <section className="hero">
         <div className="hero-text">
@@ -87,7 +92,7 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
       </section>
 
       <nav className="tabs">
-        {([['tables', 'Tables'], ...(practice ? [] : [['private', 'Private game']]), ['history', 'History'], ...(practice ? [] : [['stats', 'Stats'], ['top', 'Leaderboard']]), ['rules', 'How to play']] as [Tab, string][]).map(([k, label]) => (
+        {([['tables', 'Tables'], ...(practice ? [] : [['private', 'Private game'], ['friends', 'Friends']]), ['history', 'History'], ...(practice ? [] : [['stats', 'Stats'], ['top', 'Leaderboard']]), ['rules', 'How to play']] as [Tab, string][]).map(([k, label]) => (
           <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>
         ))}
       </nav>
@@ -112,6 +117,7 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
         {tab === 'private' && <PrivateGame transport={transport} onOpen={onOpen} toast={toast} />}
         {tab === 'history' && <History practice={practice} me={user.username} />}
         {tab === 'stats' && <Stats />}
+        {tab === 'friends' && <FriendsTab transport={transport} onOpen={onOpen} toast={toast} />}
         {tab === 'top' && <Leaderboard me={user.username} />}
         {tab === 'rules' && <Rules />}
       </main>
@@ -249,20 +255,41 @@ function Stats() {
 }
 
 function Leaderboard({ me }: { me: string }) {
-  const [rows, setRows] = useState<any[] | null>(null);
-  useEffect(() => { api('leaderboard').then(setRows).catch(() => setRows([])); }, []);
-  if (!rows) return <p className="muted">Loading…</p>;
+  const [period, setPeriod] = useState<'week' | 'all'>('week');
+  const [scope, setScope] = useState<'everyone' | 'friends'>('everyone');
+  const [data, setData] = useState<{ since: string | null; rows: any[] } | null>(null);
+  useEffect(() => {
+    setData(null);
+    api<{ since: string | null; rows: any[] }>(`leaderboard?period=${period}&scope=${scope}`).then(setData).catch(() => setData({ since: null, rows: [] }));
+  }, [period, scope]);
   return (
-    <ol className="leaders">
-      {rows.map((r, i) => (
-        <li key={r.username} className={r.username === me ? 'me' : ''}>
-          <span className="rank">{i + 1}</span>
-          <span className="mini-av" style={{ background: AVATAR_BG[r.avatar % 12] }}>{AVATARS[r.avatar % 12]}</span>
-          <span className="ln">{r.username}</span>
-          <b><span className="coin" />{fmt(r.chips)}</b>
-        </li>
-      ))}
-    </ol>
+    <div className="leaderboard">
+      <div className="lb-controls">
+        <div className="seg">
+          <button className={period === 'week' ? 'on' : ''} onClick={() => setPeriod('week')}>This week</button>
+          <button className={period === 'all' ? 'on' : ''} onClick={() => setPeriod('all')}>All time</button>
+        </div>
+        <div className="seg">
+          <button className={scope === 'everyone' ? 'on' : ''} onClick={() => setScope('everyone')}>Everyone</button>
+          <button className={scope === 'friends' ? 'on' : ''} onClick={() => setScope('friends')}>Friends</button>
+        </div>
+      </div>
+      <p className="muted small">{period === 'week' ? 'Chips won at tables since Monday. Starts over every Monday at midnight India time.' : 'Total chips held, wallet and seat.'}</p>
+      {!data && <p className="muted">Loading…</p>}
+      {data && !data.rows.length && <p className="muted">{period === 'week' ? 'No hands played yet this week.' : 'Nobody here yet.'}</p>}
+      <ol className="leaders">
+        {data?.rows.map((r, i) => (
+          <li key={r.username} className={r.username === me ? 'me' : ''}>
+            <span className="rank">{i + 1}</span>
+            <span className="mini-av" style={{ background: AVATAR_BG[r.avatar % 12] }}>{AVATARS[r.avatar % 12]}</span>
+            <span className="ln">{r.username}{period === 'week' && <small> · {r.hands} hands</small>}</span>
+            {period === 'week'
+              ? <b className={r.net >= 0 ? 'up' : 'down'}>{r.net >= 0 ? '+' : '−'}<span className="coin" />{fmt(Math.abs(r.net))}</b>
+              : <b><span className="coin" />{fmt(r.chips)}</b>}
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
 

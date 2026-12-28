@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Post, HttpCode } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Post, HttpCode, Query, BadRequestException } from '@nestjs/common';
 import { AuthService } from './auth/auth.service';
 import { StoreService } from './db/store.service';
 import { TablesService } from './game/tables.service';
@@ -18,7 +18,9 @@ export class ApiController {
   async me(@Headers('authorization') h: string) {
     const u = this.auth.fromHeader(h);
     const chips = await this.store.wallet(u.id);
-    return { user: u, chips, seat: this.tables.seatOf(u.id) };
+    // The last table you sat at, if it is still open: one tap takes you back.
+    const lastTable = this.tables.tableInfo(await this.store.lastTable(u.id));
+    return { user: u, chips, seat: this.tables.seatOf(u.id), lastTable };
   }
 
   @Post('bonus') @HttpCode(200)
@@ -34,7 +36,69 @@ export class ApiController {
   async history(@Headers('authorization') h: string) { return this.store.history(this.auth.fromHeader(h).id); }
 
   @Get('leaderboard')
-  leaderboard() { return this.store.leaderboard(); }
+  async leaderboard(@Headers('authorization') h: string, @Query('period') period?: string, @Query('scope') scope?: string) {
+    const friendsOf = scope === 'friends' ? this.auth.fromHeader(h).id : null;
+    const p = period === 'week' ? 'week' : 'all';
+    const rows = await this.store.leaderboard({ period: p, friendsOf });
+    // Old clients expect a bare list for all-time chips.
+    if (!period) return rows;
+    return { period: p, since: p === 'week' ? await this.store.weekStart() : null, rows };
+  }
+
+  // ---------- friends ----------
+
+  @Get('friends')
+  async friends(@Headers('authorization') h: string) {
+    const u = this.auth.fromHeader(h);
+    const lists = await this.store.friendLists(u.id);
+    const friends = lists.friends.map((f) => {
+      const seat = this.tables.seatOf(f.userId);
+      const table = seat ? this.tables.tableInfo(seat.tableId) : null;
+      // Where a friend sits at a private table stays private; they can invite you.
+      return { ...f, online: this.tables.isOnline(f.userId), table: table && !table.isPrivate ? table : null, atPrivateTable: !!table?.isPrivate };
+    }).sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+    return { friends, incoming: lists.incoming, outgoing: lists.outgoing };
+  }
+
+  @Post('friends/request') @HttpCode(200)
+  async requestFriend(@Headers('authorization') h: string, @Body() b: any) {
+    const u = this.auth.fromHeader(h);
+    const other = typeof b?.username === 'string' ? await this.store.userByName(b.username)
+      : b?.userId ? { id: String(b.userId) } : null;
+    if (!other) throw new BadRequestException('No player with that name');
+    const result = await this.store.requestFriend(u.id, other.id).catch((e) => { throw new BadRequestException(e.message); });
+    this.tables.notify(other.id, 'friends:changed', { from: u.username, kind: result === 'accepted' ? 'accepted' : 'request' });
+    this.tables.notify(u.id, 'friends:changed', {});
+    return { result };
+  }
+
+  @Post('friends/respond') @HttpCode(200)
+  async respondFriend(@Headers('authorization') h: string, @Body() b: any) {
+    const u = this.auth.fromHeader(h);
+    await this.store.respondFriend(u.id, String(b?.userId ?? ''), !!b?.accept).catch((e) => { throw new BadRequestException(e.message); });
+    if (b?.accept) this.tables.notify(String(b.userId), 'friends:changed', { from: u.username, kind: 'accepted' });
+    this.tables.notify(u.id, 'friends:changed', {});
+    return { ok: true };
+  }
+
+  @Post('friends/remove') @HttpCode(200)
+  async removeFriend(@Headers('authorization') h: string, @Body() b: any) {
+    const u = this.auth.fromHeader(h);
+    await this.store.removeFriend(u.id, String(b?.userId ?? ''));
+    this.tables.notify(String(b?.userId ?? ''), 'friends:changed', {});
+    return { ok: true };
+  }
+
+  @Get('recent-players')
+  async recent(@Headers('authorization') h: string) {
+    const u = this.auth.fromHeader(h);
+    const [rows, lists] = await Promise.all([this.store.recentPlayers(u.id), this.store.friendLists(u.id)]);
+    const status = new Map<string, string>();
+    for (const f of lists.friends) status.set(f.userId, 'friend');
+    for (const f of lists.outgoing) status.set(f.userId, 'requested');
+    for (const f of lists.incoming) status.set(f.userId, 'asked-you');
+    return rows.map((r) => ({ ...r, status: status.get(r.userId) ?? 'none', online: this.tables.isOnline(r.userId) }));
+  }
 
   @Get('health')
   health() { return { ok: true, tables: this.tables.count() }; }

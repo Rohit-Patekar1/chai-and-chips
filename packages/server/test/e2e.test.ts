@@ -134,7 +134,7 @@ async function query(sql: string, params: unknown[] = []) {
 }
 
 beforeAll(async () => {
-  try { execSync(`psql "${DB}" -c "drop table if exists hand_players, hands, ledger, seats, users, table_state cascade"`, { stdio: 'ignore' }); } catch { /* fresh db */ }
+  try { execSync(`psql "${DB}" -c "drop table if exists hand_players, hands, ledger, seats, friendships, users, table_state cascade"`, { stdio: 'ignore' }); } catch { /* fresh db */ }
   await startServer();
 }, 30000);
 afterAll(async () => { await stopServer(); });
@@ -316,6 +316,70 @@ describe('Teen Patti modes', () => {
   }, 30000);
 });
 
+describe('Friends, invites and weekly rankings', () => {
+  it('adds friends, shows who is online, invites to a table and ranks the week', async () => {
+    const a = await newPlayer('fr'); const b = await newPlayer('fr'); const c = await newPlayer('fr');
+    const changed = new Promise<any>((r) => b.socket.once('friends:changed', r));
+    expect((await api('friends/request', { username: b.name.toUpperCase() }, a.token)).result).toBe('requested');
+    expect((await changed).kind).toBe('request');
+    await expect(api('friends/request', { username: b.name }, a.token)).rejects.toThrow('already sent');
+    await expect(api('friends/request', { username: 'nobody-here-x' }, a.token)).rejects.toThrow('No player');
+    let lb = await api('friends', undefined, b.token);
+    expect(lb.incoming.map((x: any) => x.username)).toEqual([a.name]);
+    await api('friends/respond', { userId: lb.incoming[0].userId, accept: true }, b.token);
+    const la = await api('friends', undefined, a.token);
+    expect(la.friends.map((x: any) => [x.username, x.online])).toEqual([[b.name, true]]);
+    // Both asking each other at once makes friends without a second step.
+    await api('friends/request', { username: a.name }, c.token);
+    expect((await api('friends/request', { username: c.name }, a.token)).result).toBe('accepted');
+
+    // Play some hands together at a private table.
+    const { data } = await a.emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
+    await a.emit('table:watch', { tableId: data.tableId });
+    // Invites: only to friends who are online, and the friend gets the table.
+    const inv = new Promise<any>((r) => b.socket.once('invite', r));
+    expect((await a.emit('friend:invite', { userId: la.friends[0].userId })).ok).toBe(true);
+    const got = await inv;
+    expect(got.table.tableId).toBe(data.tableId); expect(got.from.username).toBe(a.name);
+    expect((await a.emit('friend:invite', { userId: la.friends[0].userId })).ok).toBe(false); // too soon
+    const meC = await api('me', undefined, c.token);
+    const meA = await api('me', undefined, a.token);
+    expect((await b.emit('friend:invite', { userId: meC.user.id })).ok).toBe(false); // b is not at a table
+    await b.emit('table:watch', { tableId: data.tableId });
+    expect((await b.emit('friend:invite', { userId: meC.user.id })).ok).toBe(false); // not friends
+    await a.emit('table:sit', { tableId: data.tableId, seat: 0, buyIn: 2000 });
+    await b.emit('table:sit', { tableId: data.tableId, seat: 1, buyIn: 2000 });
+    a.auto = true; b.auto = true;
+    await waitFor(() => (a.state?.handNo ?? 0) >= 6, 30000);
+    // A friend at a private table shows only as "at a private table".
+    const lb2 = await api('friends', undefined, b.token);
+    expect(lb2.friends[0].table).toBeNull(); expect(lb2.friends[0].atPrivateTable).toBe(true);
+    a.auto = false; b.auto = false;
+    await a.emit('table:leave', { tableId: data.tableId }); await b.emit('table:leave', { tableId: data.tableId });
+    await waitFor(async () => (await query('select count(*)::int as n from seats where table_id=$1', [data.tableId]))[0].n === 0, 15000);
+
+    const week = await api('leaderboard?period=week&scope=friends', undefined, a.token);
+    expect(week.since).toBeTruthy();
+    const names = week.rows.map((r: any) => r.username);
+    expect(names).toContain(a.name); expect(names).toContain(b.name);
+    const nets = week.rows.filter((r: any) => [a.name, b.name].includes(r.username)).map((r: any) => r.net);
+    expect(nets[0] + nets[1]).toBe(0); // only these two played: what one won the other lost
+    for (const r of week.rows) expect([a.name, b.name, c.name]).toContain(r.username);
+    const everyone = await api('leaderboard?period=all&scope=everyone', undefined, a.token);
+    expect(everyone.rows.length).toBeGreaterThanOrEqual(3);
+    expect(Array.isArray(await api('leaderboard'))).toBe(true); // older clients
+
+    expect((await api('me', undefined, a.token)).lastTable.tableId).toBe(data.tableId);
+    const recent = await api('recent-players', undefined, a.token);
+    expect(recent[0].username).toBe(b.name); expect(recent[0].status).toBe('friend');
+    void meA;
+    await api('friends/remove', { userId: la.friends[0].userId }, a.token);
+    expect((await api('friends', undefined, b.token)).friends.length).toBe(0);
+    for (const p of [a, b, c]) p.socket.close();
+    await waitFor(async () => !(await api('friends', undefined, c.token)).friends[0]?.online, 5000);
+  }, 90000);
+});
+
 async function seatsLeft() { return (await query('select count(*)::int as n from seats'))[0].n as number; }
 
 describe('Restarts', () => {
@@ -393,7 +457,7 @@ describe('Restarts', () => {
     await query('update users set chips = chips - 500 where id=$1', [me.user.id]);
     await query("insert into seats(user_id, table_id, stack) values ($1, 'gone-table', 500)", [me.user.id]);
     await stopServer(); await startServer();
-    expect(await seatsLeft()).toBe(0);
+    expect((await query('select count(*)::int as n from seats where user_id=$1', [me.user.id]))[0].n).toBe(0);
     expect((await api('me', undefined, token)).chips).toBe(me.chips);
     await expectChipsConserved();
   }, 60000);

@@ -5,6 +5,10 @@ import { DbService } from './db.service';
 export class GameError extends Error {}
 
 export interface SavedTable { tableId: string; version: number; state: any }
+export interface Person { userId: string; username: string; avatar: number }
+
+/** Monday 00:00 in India, when the weekly ranking starts over. */
+const WEEK_START = `(date_trunc('week', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata')`;
 
 export interface HandRecord {
   tableId: string;
@@ -40,6 +44,7 @@ export class StoreService {
       if (!upd.rowCount) throw new GameError('Not enough chips in your wallet');
       const ins = await c.query('insert into seats(user_id, table_id, stack) values ($1,$2,$3) on conflict (user_id) do nothing', [userId, tableId, buyIn]);
       if (!ins.rowCount) throw new GameError('You are already seated at a table');
+      await c.query('update users set last_table_id=$2 where id=$1', [userId, tableId]);
       await this.ledger(c, userId, -buyIn, 'buy-in', tableId);
     });
   }
@@ -155,9 +160,108 @@ export class StoreService {
     });
   }
 
-  async leaderboard(limit = 20) {
+  /**
+   * All time: total chips held. This week: chips won or lost at tables since Monday 00:00 India time.
+   * Friends: only you and your friends.
+   */
+  async leaderboard(opts: { period?: 'all' | 'week'; friendsOf?: string | null; limit?: number } = {}) {
+    const limit = opts.limit ?? 20;
+    const params: unknown[] = [limit];
+    let scope = '';
+    if (opts.friendsOf) {
+      params.push(opts.friendsOf);
+      scope = `and (u.id = $2 or u.id in (select friend_id from friendships where user_id = $2 and status = 'accepted'))`;
+    }
+    if (opts.period === 'week') {
+      const r = await this.db.query(`select u.username, u.avatar, sum(hp.net)::bigint as net, count(*)::int as hands
+        from hand_players hp join hands h on h.id = hp.hand_id join users u on u.id = hp.user_id
+        where h.ended_at >= ${WEEK_START} ${scope}
+        group by u.id order by net desc, hands desc, u.id asc limit $1`, params);
+      return r.rows.map((x) => ({ username: x.username, avatar: x.avatar, net: Number(x.net), hands: x.hands }));
+    }
     const r = await this.db.query(`select u.username, u.avatar, u.chips + coalesce(s.stack,0) as total
-      from users u left join seats s on s.user_id = u.id order by total desc, u.id asc limit $1`, [limit]);
+      from users u left join seats s on s.user_id = u.id where true ${scope} order by total desc, u.id asc limit $1`, params);
     return r.rows.map((x) => ({ username: x.username, avatar: x.avatar, chips: Number(x.total) }));
+  }
+
+  async weekStart(): Promise<string> {
+    const r = await this.db.query(`select ${WEEK_START} as t`);
+    return new Date(r.rows[0].t).toISOString();
+  }
+
+  async lastTable(userId: string): Promise<string | null> {
+    const r = await this.db.query('select last_table_id from users where id=$1', [userId]);
+    return r.rows[0]?.last_table_id ?? null;
+  }
+
+  // ---------- friends ----------
+
+  async userByName(username: string) {
+    const r = await this.db.query('select id, username, avatar from users where username_lower=$1', [username.trim().toLowerCase()]);
+    return r.rows[0] ? { id: String(r.rows[0].id), username: r.rows[0].username, avatar: r.rows[0].avatar } : null;
+  }
+
+  async friendLists(userId: string) {
+    const r = await this.db.query(`select f.user_id, f.friend_id, f.status, u.id as other, u.username, u.avatar
+      from friendships f join users u on u.id = case when f.user_id = $1 then f.friend_id else f.user_id end
+      where (f.user_id = $1 or (f.friend_id = $1 and f.status = 'pending')) order by lower(u.username)`, [userId]);
+    const friends: Person[] = []; const incoming: Person[] = []; const outgoing: Person[] = [];
+    for (const x of r.rows) {
+      const p = { userId: String(x.other), username: x.username, avatar: x.avatar };
+      if (x.status === 'accepted') friends.push(p);
+      else if (String(x.user_id) === userId) outgoing.push(p);
+      else incoming.push(p);
+    }
+    return { friends, incoming, outgoing };
+  }
+
+  async areFriends(a: string, b: string) {
+    const r = await this.db.query(`select 1 from friendships where user_id=$1 and friend_id=$2 and status='accepted'`, [a, b]);
+    return !!r.rowCount;
+  }
+
+  /** Ask to be friends. If they already asked you, you become friends straight away. */
+  async requestFriend(userId: string, otherId: string): Promise<'requested' | 'accepted'> {
+    if (userId === otherId) throw new GameError('That is you');
+    return this.db.tx(async (c) => {
+      const theirs = await c.query('select status from friendships where user_id=$1 and friend_id=$2 for update', [otherId, userId]);
+      const mine = await c.query('select status from friendships where user_id=$1 and friend_id=$2 for update', [userId, otherId]);
+      if (mine.rows[0]?.status === 'accepted') throw new GameError('You are already friends');
+      if (theirs.rows[0]?.status === 'pending') {
+        await c.query(`update friendships set status='accepted' where user_id=$1 and friend_id=$2`, [otherId, userId]);
+        await c.query(`insert into friendships(user_id, friend_id, status) values ($1,$2,'accepted') on conflict (user_id, friend_id) do update set status='accepted'`, [userId, otherId]);
+        return 'accepted';
+      }
+      if (mine.rowCount) throw new GameError('Request already sent');
+      const n = await c.query('select count(*)::int as n from friendships where user_id=$1', [userId]);
+      if (n.rows[0].n >= 200) throw new GameError('You can have up to 200 friends and requests');
+      await c.query(`insert into friendships(user_id, friend_id, status) values ($1,$2,'pending')`, [userId, otherId]);
+      return 'requested';
+    });
+  }
+
+  async respondFriend(userId: string, fromId: string, accept: boolean) {
+    await this.db.tx(async (c) => {
+      const req = await c.query(`select 1 from friendships where user_id=$1 and friend_id=$2 and status='pending' for update`, [fromId, userId]);
+      if (!req.rowCount) throw new GameError('That request is no longer open');
+      if (!accept) { await c.query('delete from friendships where user_id=$1 and friend_id=$2', [fromId, userId]); return; }
+      await c.query(`update friendships set status='accepted' where user_id=$1 and friend_id=$2`, [fromId, userId]);
+      await c.query(`insert into friendships(user_id, friend_id, status) values ($1,$2,'accepted') on conflict (user_id, friend_id) do update set status='accepted'`, [userId, fromId]);
+    });
+  }
+
+  /** Unfriend, or cancel a request either way. */
+  async removeFriend(userId: string, otherId: string) {
+    await this.db.query('delete from friendships where (user_id=$1 and friend_id=$2) or (user_id=$2 and friend_id=$1)', [userId, otherId]);
+  }
+
+  /** People you shared hands with in the last two weeks, newest first. */
+  async recentPlayers(userId: string, limit = 12) {
+    const r = await this.db.query(`select u.id, u.username, u.avatar, max(h.ended_at) as last
+      from hand_players me join hand_players o on o.hand_id = me.hand_id and o.user_id <> me.user_id
+      join hands h on h.id = me.hand_id join users u on u.id = o.user_id
+      where me.user_id = $1 and h.ended_at > now() - interval '14 days'
+      group by u.id order by last desc limit $2`, [userId, limit]);
+    return r.rows.map((x) => ({ userId: String(x.id), username: x.username, avatar: x.avatar, lastPlayed: x.last }));
   }
 }
