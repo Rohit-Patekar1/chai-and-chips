@@ -7,6 +7,7 @@ import { spawn, ChildProcess, execSync } from 'child_process';
 import { io, Socket } from 'socket.io-client';
 import { Client } from 'pg';
 import { resolve } from 'path';
+import { buildReplay } from '../../web/src/replay';
 
 const PORT = 3299;
 const URL = `http://localhost:${PORT}`;
@@ -314,6 +315,45 @@ describe('Teen Patti modes', () => {
     expect(p.state.settings.variant).toBe('classic');
     p.socket.close();
   }, 30000);
+});
+
+describe('Hand replay', () => {
+  it('rebuilds every saved hand step by step, matching the saved pot and results', async () => {
+    const ps = await Promise.all([0, 1, 2].map(() => newPlayer('rp')));
+    for (const game of ['holdem', 'teenpatti'] as const) {
+      const { data } = await ps[0].emit('table:create', { game, bigBlind: 20, boot: 10, bots: false });
+      for (const [i, p] of ps.entries()) {
+        await p.emit('table:watch', { code: data.code }); await waitFor(() => !!p.state && p.state.id === data.tableId, 5000);
+        p.auto = true;
+        await p.emit('table:sit', { tableId: data.tableId, seat: i, buyIn: game === 'holdem' ? 2000 : p.state.settings.minBuyIn * 2 });
+      }
+      await waitFor(() => (ps[0].state?.handNo ?? 0) >= 8, 60000);
+      for (const p of ps) { p.auto = false; await p.emit('table:leave', { tableId: data.tableId }); }
+      await waitFor(async () => (await query('select count(*)::int as n from seats where table_id=$1', [data.tableId]))[0].n === 0, 20000);
+    }
+    const hist = await api('history', undefined, ps[1].token);
+    expect(hist.length).toBeGreaterThan(10);
+    for (const h of hist) {
+      const steps = buildReplay(h.summary);
+      const last = steps[steps.length - 1];
+      expect(last.final).toBe(true);
+      expect(last.pot).toBe(h.summary.pot);
+      for (const p of last.players) {
+        expect(p.stack).toBe(p.startStack! + p.net);
+        const saved = h.summary.players.find((x: any) => x.seat === p.seat);
+        if (!saved.you && !saved.revealed) expect(p.cards).toBeNull();
+      }
+      // Before the end, only your own cards show.
+      for (const st of steps.slice(0, -1)) for (const p of st.players) if (!p.you) expect(p.cards).toBeNull();
+      // Pot only grows, and the board only grows, step by step.
+      for (let k = 1; k < steps.length; k++) {
+        expect(steps[k].pot).toBeGreaterThanOrEqual(steps[k - 1].pot);
+        expect(steps[k].board.length).toBeGreaterThanOrEqual(steps[k - 1].board.length);
+      }
+      if (h.game === 'holdem') expect(last.board).toEqual(h.summary.board);
+    }
+    for (const p of ps) p.socket.close();
+  }, 150000);
 });
 
 describe('Friends, invites and weekly rankings', () => {

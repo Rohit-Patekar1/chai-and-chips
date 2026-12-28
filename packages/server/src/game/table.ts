@@ -714,15 +714,21 @@ export class Table {
     const net = h.result!.net;
     for (const p of h.players) { const seat = this.findSeat(p.id); if (seat) seat.stack = p.stack; }
     const summary = {
-      game: this.s.game, table: this.s.name, handNo: this.handNo, pot, reason,
+      game: this.s.game, table: this.s.name, handNo: this.handNo, pot, reason, dealerSeat: this.dealerSeat,
+      blinds: isHoldem ? [this.s.smallBlind, this.s.bigBlind] : undefined, boot: isHoldem ? undefined : this.s.boot,
       variant: isHoldem ? undefined : (h as TeenPattiHand).variant, joker: isHoldem ? undefined : (h as TeenPattiHand).jokerCard,
       board: isHoldem ? (h as HoldemHand).board : [],
       players: h.players.map((p) => ({
-        userId: p.id, name: nameOf(p.id), seat: p.seat, net: net[p.id], won: winnersSet.has(p.id),
+        userId: p.id, name: nameOf(p.id), seat: p.seat, net: net[p.id], won: winnersSet.has(p.id), startStack: p.startStack,
         cards: isHoldem ? (p as any).hole : (p as any).cards, revealed: !!revealedById[p.id],
         handName: revealedById[p.id]?.handName ?? null, isBot: !!this.findSeat(p.id)?.isBot,
       })),
-      log: h.log.map((e: any) => ({ ...e, name: e.id ? nameOf(e.id) : undefined, id: undefined, target: e.target ? nameOf(e.target) : undefined, loser: e.loser ? nameOf(e.loser) : undefined })),
+      // Names and seats only: user ids stay out of history.
+      log: h.log.map((e: any) => ({
+        ...e, name: e.id ? nameOf(e.id) : undefined, seat: e.id ? seatOf(e.id) : undefined, id: undefined,
+        target: e.target ? nameOf(e.target) : undefined, targetSeat: e.target ? seatOf(e.target) : undefined,
+        loser: e.loser ? nameOf(e.loser) : undefined, loserSeat: e.loser ? seatOf(e.loser) : undefined,
+      })),
     };
     const humanPlayers = h.players.filter((p) => !this.findSeat(p.id)?.isBot && this.findSeat(p.id));
     const record = {

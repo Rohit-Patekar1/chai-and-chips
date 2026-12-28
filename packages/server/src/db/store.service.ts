@@ -152,7 +152,7 @@ export class StoreService {
       const summary = x.summary ?? {};
       // Only your own cards and cards shown at showdown are visible in history.
       const players = (summary.players ?? []).map((p: any) => ({
-        name: p.name, seat: p.seat, net: p.net, won: p.won, isBot: p.isBot, handName: p.handName, revealed: p.revealed,
+        name: p.name, seat: p.seat, net: p.net, won: p.won, isBot: p.isBot, handName: p.handName, revealed: p.revealed, startStack: p.startStack,
         you: p.userId === userId,
         cards: p.userId === userId || p.revealed ? p.cards : null,
       }));

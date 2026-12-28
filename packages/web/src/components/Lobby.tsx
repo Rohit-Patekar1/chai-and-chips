@@ -6,6 +6,7 @@ import { PracticeTransport } from '../transport';
 import { api } from '../api';
 import { fmt, short, AVATARS, AVATAR_BG, GAME_NAME } from '../format';
 import { FriendsTab } from './Friends';
+import { Replay } from './Replay';
 import { Icon, useToasts } from './ui';
 import { Card } from './Card';
 
@@ -194,6 +195,7 @@ function PrivateGame({ transport, onOpen, toast }: { transport: Transport; onOpe
 function History({ practice, me }: { practice: boolean; me: string }) {
   const [rows, setRows] = useState<any[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [replay, setReplay] = useState<any | null>(null);
   useEffect(() => {
     if (practice) setRows(PracticeTransport.history());
     else api('history').then(setRows).catch(() => setRows([]));
@@ -212,6 +214,7 @@ function History({ practice, me }: { practice: boolean; me: string }) {
           </div>
           {open === h.id && (
             <div className="hist-detail">
+              <button className="btn small gold replay-btn" onClick={(e) => { e.stopPropagation(); setReplay(h); }}><Icon name="play" /> Replay this hand</button>
               {h.summary.board?.length > 0 && <div className="hist-board">{h.summary.board.map((c: string) => <Card key={c} card={c} size="xs" />)}</div>}
               {h.summary.players.map((p: any) => (
                 <div key={p.seat} className="hist-player">
@@ -228,6 +231,7 @@ function History({ practice, me }: { practice: boolean; me: string }) {
           )}
         </div>
       ))}
+      {replay && <Replay hand={replay} onClose={() => setReplay(null)} />}
     </div>
   );
 }
