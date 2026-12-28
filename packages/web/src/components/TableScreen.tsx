@@ -173,7 +173,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
     }
     const isMe = i === view.you.seat;
     const peer = peerOf(s);
-    const video = isMe ? (call?.cam ? call.local : null) : peer?.cam ? peer.stream : null;
+    const video = isMe ? (call?.cam ? call.local : null) : peer?.cam && call?.wantVideo && !peer.failed ? peer.stream : null;
     const left = s.isTurn && hand?.deadline ? Math.max(0, hand.deadline - now) : null;
     const ring = left !== null ? left / (hand!.turnMs || 1) : null;
     const showCards = !isMe && ((s.inHand && !s.folded) || s.cards);
@@ -212,6 +212,14 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
               </button>
             )}
             {isMe && call?.joined && <span className={`peer-mic self ${call.mic ? 'on' : ''}`}><Icon name={call.mic ? 'mic' : 'micoff'} /></span>}
+            {peer?.failed && (
+              <button className="peer-warn" title={`Voice and video couldn't connect with ${s.name}`}
+                onClick={() => toast(call?.relayAvailable
+                  ? `Voice and video couldn't connect with ${s.name}. Ask them to check their connection and rejoin the call.`
+                  : `Voice and video couldn't connect with ${s.name}. Some mobile networks block direct calls; switching to Wi-Fi usually fixes it.`, 'info')}>
+                <Icon name="warn" />
+              </button>
+            )}
           </div>
           <div className="plate">
             <div className="plate-name">{s.isBot && <span className="bot-tag">BOT</span>}{isMe ? 'You' : s.name.replace(' (bot)', '')}</div>
@@ -264,6 +272,12 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
         <div className="top-actions">
           <button className={`icon-btn ${call?.mic ? 'active' : ''}`} onClick={toggleMic} title={call?.mic ? 'Mute your mic' : 'Turn on your mic'}><Icon name={call?.mic ? 'mic' : 'micoff'} /></button>
           <button className={`icon-btn ${call?.cam ? 'active' : ''}`} onClick={toggleCam} title={call?.cam ? 'Turn off camera' : 'Turn on camera'}><Icon name={call?.cam ? 'cam' : 'camoff'} /></button>
+          {call?.joined && (
+            <button className={`icon-btn ${call.wantVideo ? '' : 'saver'}`} onClick={() => {
+              call.setWantVideo(!call.wantVideo);
+              toast(call.wantVideo ? 'Showing everyone’s video' : 'Data saver on: you still hear everyone, but their video is off', 'info');
+            }} title={call.wantVideo ? 'Data saver: stop receiving video' : 'Show everyone’s video'}><Icon name={call.wantVideo ? 'eye' : 'eyeoff'} /></button>
+          )}
           {call?.joined && <button className="icon-btn danger" onClick={leaveCall} title="Leave voice and video"><Icon name="hangup" /></button>}
           <button className="icon-btn" onClick={() => { setMuted(!muted); setMutedState(!muted); }} title={muted ? 'Sounds on' : 'Sounds off'}><Icon name={muted ? 'soundoff' : 'sound'} /></button>
           <button className="icon-btn chat-btn" onClick={() => { setChatOpen(!chatOpen); setUnread(0); }} title="Chat"><Icon name="chat" />{unread > 0 && <i className="badge">{unread}</i>}</button>

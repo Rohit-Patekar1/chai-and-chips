@@ -44,6 +44,8 @@ const P: Record<string, string> = {
   play: 'M7 5l12 7-12 7z',
   lock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3',
   dots: 'M5 12h.01M12 12h.01M19 12h.01',
+  eyeoff: 'M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.1 3.9M6.6 6.6C3.9 8.4 2 12 2 12s4 7 10 7a9.6 9.6 0 0 0 4.2-1M9.9 9.9a3 3 0 0 0 4.2 4.2',
+  warn: 'M12 3l10 18H2zM12 10v5M12 18h.01',
 };
 export function Icon({ name }: { name: string }) {
   return (

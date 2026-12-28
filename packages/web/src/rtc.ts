@@ -6,16 +6,45 @@ import { api } from './api';
  * which suits a card table of up to 9. The game server only passes the connection messages along.
  * Each connection carries one audio and one video slot from the start, so turning the mic or camera
  * on later only swaps a track in, with no renegotiation.
+ *
+ * In a mesh each person uploads one video per other person, so the video quality we send drops as the
+ * call grows, and drops further for a connection that runs short of bandwidth. Voice always comes first.
+ * Someone on mobile data can stop receiving video ("data saver"); the others then stop sending it to them.
  */
 export interface Peer {
   userId: string;
   name: string;
   mic: boolean;
   cam: boolean;
+  /** They want to receive video (false when they use data saver). */
+  wantVideo: boolean;
   stream: MediaStream;
   mutedByMe: boolean;
   state: RTCPeerConnectionState | 'new';
+  /** The direct connection failed even after retrying; usually a network that needs a relay. */
+  failed: boolean;
+  /** Our link to them is short of bandwidth, so we send them very low quality video. */
+  slow: boolean;
+  /** The connection goes through the relay server. */
+  relayed: boolean;
 }
+
+/** How much video to send to each person, by how many others are in the call. */
+export function videoBudget(others: number, slow: boolean): { maxBitrate: number; maxFramerate: number; scale: number } {
+  if (slow) return { maxBitrate: 60_000, maxFramerate: 8, scale: 2.5 };
+  if (others <= 2) return { maxBitrate: 350_000, maxFramerate: 20, scale: 1 };
+  if (others <= 4) return { maxBitrate: 220_000, maxFramerate: 15, scale: 1.25 };
+  if (others <= 6) return { maxBitrate: 150_000, maxFramerate: 12, scale: 1.5 };
+  return { maxBitrate: 110_000, maxFramerate: 10, scale: 2 };
+}
+
+/** The browser says the person is saving data or on a slow mobile connection. */
+export function prefersDataSaver(): boolean {
+  const c = (navigator as any).connection;
+  return !!c && (c.saveData === true || ['slow-2g', '2g', '3g'].includes(c.effectiveType));
+}
+
+interface JoinReply { you?: string; peers: { userId: string; name: string; mic: boolean; cam: boolean; wantVideo?: boolean }[] }
 
 export class TableCall {
   peers = new Map<string, Peer>();
@@ -24,6 +53,13 @@ export class TableCall {
   cam = false;
   joined = false;
   error = '';
+  /** Receive other people's video. Off saves mobile data; voice keeps working. */
+  wantVideo = !prefersDataSaver();
+  /** The server has a relay (TURN) for networks that block direct connections. */
+  relayAvailable = false;
+  private selfId = '';
+  private restarts = new Map<string, number>();
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
   private pcs = new Map<string, RTCPeerConnection>();
   private pendingIce = new Map<string, RTCIceCandidateInit[]>();
   private offs: (() => void)[] = [];
@@ -36,29 +72,45 @@ export class TableCall {
   async join(opts: { mic: boolean; cam: boolean }) {
     if (this.joined) return;
     this.error = '';
-    try { const cfg = await api<{ iceServers: RTCIceServer[] }>('rtc-config'); if (cfg.iceServers?.length) this.ice = cfg.iceServers; } catch { /* keep STUN */ }
+    try {
+      const cfg = await api<{ iceServers: RTCIceServer[]; relay?: boolean }>('rtc-config');
+      if (cfg.iceServers?.length) this.ice = cfg.iceServers;
+      this.relayAvailable = !!cfg.relay;
+    } catch { /* keep STUN */ }
     if (opts.mic) await this.enableMic().catch((e) => { this.error = e.message; });
     if (opts.cam) await this.enableCam().catch((e) => { this.error = e.message; });
     this.offs.push(
-      this.t.on('rtc:peer-joined', (p) => { this.addPeer(p.userId, p.name, p.mic, p.cam); this.onChange(); }),
-      this.t.on('rtc:peer-left', (p) => { this.dropPeer(p.userId); this.onChange(); }),
-      this.t.on('rtc:peer-state', (p) => { const x = this.peers.get(p.userId); if (x) { x.mic = p.mic; x.cam = p.cam; this.onChange(); } }),
+      this.t.on('rtc:peer-joined', (p) => { this.addPeer(p.userId, p.name, p.mic, p.cam, p.wantVideo !== false); this.tune(); this.onChange(); }),
+      this.t.on('rtc:peer-left', (p) => { this.dropPeer(p.userId); this.tune(); this.onChange(); }),
+      this.t.on('rtc:peer-state', (p) => {
+        const x = this.peers.get(p.userId);
+        if (x) { x.mic = p.mic; x.cam = p.cam; if (typeof p.wantVideo === 'boolean') x.wantVideo = p.wantVideo; this.tune(); this.onChange(); }
+      }),
       this.t.on('rtc:signal', (m) => this.onSignal(m.from, m.data)),
       this.t.on('rtc:kicked', () => { this.leave(); this.error = 'You joined the call from another tab'; this.onChange(); }),
       this.t.on('reconnected', () => { if (this.joined) this.rejoin(); }),
     );
-    const r = await this.t.emit<{ peers: { userId: string; name: string; mic: boolean; cam: boolean }[] }>('rtc:join', { tableId: this.tableId, mic: this.mic, cam: this.cam });
+    const r = await this.t.emit<JoinReply>('rtc:join', { tableId: this.tableId, mic: this.mic, cam: this.cam, wantVideo: this.wantVideo });
     this.joined = true;
+    this.selfId = r.you ?? '';
     // The newcomer calls everyone already in the room.
-    for (const p of r.peers) { this.addPeer(p.userId, p.name, p.mic, p.cam); this.call(p.userId); }
+    for (const p of r.peers) { this.addPeer(p.userId, p.name, p.mic, p.cam, p.wantVideo !== false); this.call(p.userId); }
+    this.statsTimer = setInterval(() => this.checkLinks(), 4000);
     this.onChange();
+  }
+
+  /** Turn incoming video on or off (data saver). */
+  setWantVideo(on: boolean) {
+    this.wantVideo = on;
+    this.pushState();
   }
 
   private async rejoin() {
     for (const id of [...this.peers.keys()]) this.dropPeer(id);
     try {
-      const r = await this.t.emit<{ peers: { userId: string; name: string; mic: boolean; cam: boolean }[] }>('rtc:join', { tableId: this.tableId, mic: this.mic, cam: this.cam });
-      for (const p of r.peers) { this.addPeer(p.userId, p.name, p.mic, p.cam); this.call(p.userId); }
+      const r = await this.t.emit<JoinReply>('rtc:join', { tableId: this.tableId, mic: this.mic, cam: this.cam, wantVideo: this.wantVideo });
+      this.selfId = r.you ?? this.selfId;
+      for (const p of r.peers) { this.addPeer(p.userId, p.name, p.mic, p.cam, p.wantVideo !== false); this.call(p.userId); }
     } catch { /* will retry on next reconnect */ }
     this.onChange();
   }
@@ -66,6 +118,8 @@ export class TableCall {
   leave() {
     if (this.joined) this.t.emit('rtc:leave').catch(() => undefined);
     this.joined = false;
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    this.statsTimer = null;
     this.offs.forEach((f) => f()); this.offs = [];
     for (const id of [...this.peers.keys()]) this.dropPeer(id);
     this.audioTrack?.stop(); this.videoTrack?.stop();
@@ -116,22 +170,76 @@ export class TableCall {
   }
 
   private pushState() {
-    if (this.joined) this.t.emit('rtc:state', { mic: this.mic, cam: this.cam }).catch(() => undefined);
+    if (this.joined) this.t.emit('rtc:state', { mic: this.mic, cam: this.cam, wantVideo: this.wantVideo }).catch(() => undefined);
     this.onChange();
   }
 
   private replace(kind: 'audio' | 'video', track: MediaStreamTrack | null) {
+    if (kind === 'video') { this.tune(); return; }
     for (const pc of this.pcs.values()) {
       const tr = pc.getTransceivers().find((x) => x.receiver.track?.kind === kind);
       tr?.sender.replaceTrack(track).catch(() => undefined);
     }
   }
 
-  private addPeer(userId: string, name: string, mic: boolean, cam: boolean) {
+  /** The video we send to one person: none if they saved data, otherwise sized for the call. */
+  private videoFor(peer: Peer | undefined) { return peer && peer.wantVideo ? this.videoTrack : null; }
+
+  /** Set what each person gets from us: the camera track (or none) and how much bandwidth it may use. */
+  private tune() {
+    const others = this.pcs.size;
+    for (const [id, pc] of this.pcs) {
+      const peer = this.peers.get(id);
+      const tr = pc.getTransceivers().find((x) => x.receiver.track?.kind === 'video');
+      if (!tr) continue;
+      const track = this.videoFor(peer);
+      if (tr.sender.track !== track) tr.sender.replaceTrack(track).catch(() => undefined);
+      const b = videoBudget(others, !!peer?.slow);
+      try {
+        const p = tr.sender.getParameters();
+        if (!p.encodings?.length) continue; // not negotiated yet; tuned again once connected
+        const e = p.encodings[0];
+        if (e.maxBitrate === b.maxBitrate && e.maxFramerate === b.maxFramerate && e.scaleResolutionDownBy === b.scale) continue;
+        e.maxBitrate = b.maxBitrate; e.maxFramerate = b.maxFramerate; e.scaleResolutionDownBy = b.scale;
+        tr.sender.setParameters(p).catch(() => undefined);
+      } catch { /* older browsers: keep defaults */ }
+    }
+  }
+
+  /** Every few seconds: note which links are short of bandwidth or go through the relay. */
+  private async checkLinks() {
+    let changed = false;
+    for (const [id, pc] of this.pcs) {
+      const peer = this.peers.get(id);
+      if (!peer || pc.connectionState !== 'connected') continue;
+      try {
+        const stats = await pc.getStats();
+        let available = Infinity; let relayed = false; let limited = false;
+        stats.forEach((r: any) => {
+          if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') {
+            if (typeof r.availableOutgoingBitrate === 'number') available = r.availableOutgoingBitrate;
+            const local = stats.get(r.localCandidateId) as any;
+            relayed = local?.candidateType === 'relay';
+          }
+          if (r.type === 'outbound-rtp' && r.kind === 'video' && r.qualityLimitationReason === 'bandwidth') limited = true;
+        });
+        // Below about 150 kbps there is room for voice and only a trickle of video.
+        const slow = available < 150_000 || (limited && available < 300_000);
+        const recovered = available > 400_000;
+        if (slow && !peer.slow) { peer.slow = true; changed = true; }
+        else if (peer.slow && recovered) { peer.slow = false; changed = true; }
+        if (peer.relayed !== relayed) { peer.relayed = relayed; changed = true; }
+      } catch { /* closed meanwhile */ }
+    }
+    if (changed) { this.tune(); this.onChange(); }
+  }
+
+  private addPeer(userId: string, name: string, mic: boolean, cam: boolean, wantVideo = true) {
+    const mutedByMe = this.peers.get(userId)?.mutedByMe ?? false;
     if (this.pcs.has(userId)) this.dropPeer(userId);
     const pc = new RTCPeerConnection({ iceServers: this.ice });
     const stream = new MediaStream();
-    const peer: Peer = { userId, name, mic, cam, stream, mutedByMe: this.peers.get(userId)?.mutedByMe ?? false, state: 'new' };
+    const peer: Peer = { userId, name, mic, cam, wantVideo, stream, mutedByMe, state: 'new', failed: false, slow: false, relayed: false };
     this.peers.set(userId, peer);
     this.pcs.set(userId, pc);
     pc.onicecandidate = (e) => { if (e.candidate) this.signal(userId, { kind: 'candidate', candidate: e.candidate.toJSON() }); };
@@ -141,9 +249,26 @@ export class TableCall {
     };
     pc.onconnectionstatechange = () => {
       peer.state = pc.connectionState;
-      if (pc.connectionState === 'failed') pc.restartIce?.();
+      if (pc.connectionState === 'connected') { peer.failed = false; this.restarts.delete(userId); this.tune(); }
+      if (pc.connectionState === 'failed') this.retry(userId, pc, peer);
       this.onChange();
     };
+  }
+
+  /**
+   * Try the connection again with fresh network routes. Only one side starts the retry, so the two
+   * never talk over each other. After two tries we stop and show that the link could not be made.
+   */
+  private async retry(userId: string, pc: RTCPeerConnection, peer: Peer) {
+    const n = (this.restarts.get(userId) ?? 0) + 1;
+    this.restarts.set(userId, n);
+    if (n > 2) { peer.failed = true; this.onChange(); return; }
+    if (!this.selfId || this.selfId > userId) return; // the other side starts it
+    try {
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      this.signal(userId, { kind: 'offer', sdp: offer.sdp });
+    } catch { peer.failed = true; this.onChange(); }
   }
 
   private dropPeer(userId: string) {
@@ -151,6 +276,7 @@ export class TableCall {
     this.pcs.delete(userId);
     this.peers.delete(userId);
     this.pendingIce.delete(userId);
+    this.restarts.delete(userId);
   }
 
   private attachLocal(pc: RTCPeerConnection) {
@@ -158,8 +284,8 @@ export class TableCall {
       tr.direction = 'sendrecv';
       const kind = tr.receiver.track?.kind;
       if (kind === 'audio' && this.audioTrack) tr.sender.replaceTrack(this.audioTrack).catch(() => undefined);
-      if (kind === 'video' && this.videoTrack) tr.sender.replaceTrack(this.videoTrack).catch(() => undefined);
     }
+    this.tune();
   }
 
   private async call(userId: string) {
@@ -175,6 +301,7 @@ export class TableCall {
   private async onSignal(from: string, data: any) {
     let pc = this.pcs.get(from);
     if (!pc && data.kind === 'offer') { this.addPeer(from, this.peers.get(from)?.name ?? '', false, false); pc = this.pcs.get(from); }
+    // A retry offer arrives on a connection that already exists; answering it is all that is needed.
     if (!pc) return;
     try {
       if (data.kind === 'offer') {

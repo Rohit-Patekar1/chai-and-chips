@@ -24,6 +24,7 @@ function startServer(extra: Record<string, string> = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stderr!.on('data', (d) => process.env.E2E_VERBOSE && process.stderr.write(d));
+  server.stdout!.on('data', (d) => process.env.E2E_VERBOSE && process.stderr.write(d));
   return waitFor(async () => (await fetch(`${URL}/api/health`).then((r) => r.ok).catch(() => false)), 15000);
 }
 async function stopServer(signal: NodeJS.Signals = 'SIGTERM') {
@@ -263,9 +264,12 @@ describe('Seamless play', () => {
     const j1 = await a.emit('rtc:join', { tableId: data.tableId, mic: true, cam: false });
     expect(j1.data.peers).toEqual([]);
     const joined = new Promise<any>((r) => a.socket.once('rtc:peer-joined', r));
-    const j2 = await b.emit('rtc:join', { tableId: data.tableId, mic: true, cam: true });
+    const j2 = await b.emit('rtc:join', { tableId: data.tableId, mic: true, cam: true, wantVideo: false });
+    expect(j2.data.you).toBeTruthy();
+    expect(j2.data.peers[0].wantVideo).toBe(true);
     expect(j2.data.peers.map((x: any) => x.name)).toEqual([a.name]);
     expect((await joined).name).toBe(b.name);
+    expect((await joined).wantVideo).toBe(false);
     const got = new Promise<any>((r) => a.socket.once('rtc:signal', r));
     const bId = (await joined).userId;
     const aId = j2.data.peers[0].userId;
@@ -298,7 +302,7 @@ describe('Restarts', () => {
     const potBefore = before.hand.pot;
     await stopServer('SIGTERM');
     a.socket.close(); b.socket.close();
-    await startServer({ TURN_SECONDS: '30' });
+    await startServer({ TURN_SECONDS: '5' });
     const a2 = await connect(a.name, a.token); const b2 = await connect(b.name, b.token);
     await waitFor(() => !!a2.state && !!b2.state, 10000);
     // Same table by code, same hand, same cards and pot.

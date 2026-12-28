@@ -27,6 +27,14 @@ packages/
   empty seats on public tables, between-hand housekeeping is serialised per table so database writes never interleave.
 - **Voice and video.** WebRTC mesh (each person connects to each other person, fine for a 5–9 seat table). The server
   only relays offers/answers/ICE candidates (`rtc:*` events). STUN is free; a TURN relay is optional (see below).
+  The video each person sends drops in bitrate, frame rate and size as the call grows (350 kbps at up to 3 people,
+  down to 110 kbps at 9) and drops further on a link short of bandwidth. Data saver stops incoming video
+  (the others stop sending it); it starts on by itself when the browser reports Save-Data or a 2G/3G link.
+  A failed connection retries with an ICE restart twice before the seat shows a warning.
+- **Restarts:** every table (hand in progress and deck included) is saved to `table_state` after each change and
+  with each finished hand. A new server answers health checks, then waits on a Postgres advisory lock until the
+  old one has saved and let go, restores the tables, matches seats to the `seats` rows and refunds any seat no
+  table holds.
 
 ### Teen Patti rules used
 
@@ -86,6 +94,8 @@ npm test
 | `STUN_URLS` | Google public STUN | comma separated |
 | `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | none | any static TURN server |
 | `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` | none | Cloudflare TURN (short-lived credentials fetched by the server) |
+| `METERED_DOMAIN`, `METERED_API_KEY` | none | Metered.ca TURN (credentials fetched by the server) |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | 20 on Railway | time the old server gets to save its tables during a deploy |
 
 ## Deploy (Railway)
 

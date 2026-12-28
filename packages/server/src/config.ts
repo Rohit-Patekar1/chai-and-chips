@@ -37,6 +37,9 @@ export const config = {
   /** Optional Cloudflare TURN key: short-lived relay credentials are fetched per request. */
   cfTurnKeyId: process.env.CF_TURN_KEY_ID || '',
   cfTurnApiToken: process.env.CF_TURN_API_TOKEN || '',
+  /** Metered.ca TURN: the app domain (like yourapp.metered.live) and its API key. */
+  meteredDomain: (process.env.METERED_DOMAIN || '').replace(/^https?:\/\//, '').replace(/\/.*$/, ''),
+  meteredApiKey: process.env.METERED_API_KEY || '',
 };
 
 export type AppConfig = typeof config;

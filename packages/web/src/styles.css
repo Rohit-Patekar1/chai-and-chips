@@ -428,3 +428,12 @@ input[type=range] { width: 100%; accent-color: var(--gold); }
 .portrait .table-top { padding-bottom: 2px; } .portrait .top-actions .icon-btn { width: 34px; height: 34px; }
 .compact .felt-logo { display: none; }
 .compact .felt-wrap { padding-top: 26px; }
+
+/* voice and video: data saver and connection trouble */
+.icon-btn.saver { color: #f5c26b; border-color: rgba(245, 194, 107, .5); }
+.peer-warn {
+  position: absolute; left: -4px; bottom: -4px; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; padding: 0; border: 0; cursor: pointer;
+  background: #e0a33a; color: #1d1405; box-shadow: 0 1px 4px rgba(0,0,0,.5); z-index: 3;
+}
+.peer-warn .icon { width: 12px; height: 12px; }

@@ -8,7 +8,8 @@ import { TablesService } from './tables.service';
 import { TableError } from './table';
 import { GameError } from '../db/store.service';
 
-interface RtcMember { userId: string; name: string; socketId: string; mic: boolean; cam: boolean }
+/** wantVideo false: this person saves data and receives no video, so the others stop sending it to them. */
+interface RtcMember { userId: string; name: string; socketId: string; mic: boolean; cam: boolean; wantVideo: boolean }
 
 /** Wraps a handler so the client gets { ok } or { error } back through the socket.io acknowledgement. */
 async function ack(fn: () => unknown) {
@@ -180,12 +181,12 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       // One call connection per person: replace an older tab.
       const old = room.get(u.id);
       if (old && old.socketId !== s.id) this.server.to(old.socketId).emit('rtc:kicked', { reason: 'Joined from another tab' });
-      const me: RtcMember = { userId: u.id, name: u.username, socketId: s.id, mic: !!b?.mic, cam: !!b?.cam };
-      const peers = [...room.values()].filter((m) => m.userId !== u.id).map(({ userId, name, mic, cam }) => ({ userId, name, mic, cam }));
+      const me: RtcMember = { userId: u.id, name: u.username, socketId: s.id, mic: !!b?.mic, cam: !!b?.cam, wantVideo: b?.wantVideo !== false };
+      const peers = [...room.values()].filter((m) => m.userId !== u.id).map(({ userId, name, mic, cam, wantVideo }) => ({ userId, name, mic, cam, wantVideo }));
       room.set(u.id, me);
       s.data.rtcTable = tableId;
-      for (const m of room.values()) if (m.userId !== u.id) this.server.to(m.socketId).emit('rtc:peer-joined', { userId: u.id, name: u.username, mic: me.mic, cam: me.cam });
-      return { peers };
+      for (const m of room.values()) if (m.userId !== u.id) this.server.to(m.socketId).emit('rtc:peer-joined', { userId: u.id, name: u.username, mic: me.mic, cam: me.cam, wantVideo: me.wantVideo });
+      return { you: u.id, peers };
     });
   }
 
@@ -212,7 +213,8 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       const me = room?.get(u.id);
       if (!room || !me || me.socketId !== s.id) return;
       me.mic = !!b?.mic; me.cam = !!b?.cam;
-      for (const m of room.values()) if (m.userId !== u.id) this.server.to(m.socketId).emit('rtc:peer-state', { userId: u.id, mic: me.mic, cam: me.cam });
+      if (typeof b?.wantVideo === 'boolean') me.wantVideo = b.wantVideo;
+      for (const m of room.values()) if (m.userId !== u.id) this.server.to(m.socketId).emit('rtc:peer-state', { userId: u.id, mic: me.mic, cam: me.cam, wantVideo: me.wantVideo });
     });
   }
 
