@@ -137,7 +137,13 @@ export class ApiController implements OnModuleInit {
           method: 'POST', headers: { authorization: `Bearer ${config.cfTurnApiToken}`, 'content-type': 'application/json' },
           body: JSON.stringify({ ttl: 86400 }), signal: AbortSignal.timeout(5000),
         });
-        if (!r.ok) return { servers: [], provider: 'Cloudflare', detail: `credential request failed with HTTP ${r.status}` };
+        if (!r.ok) {
+          // Say what the status usually means. The key itself never goes in the log.
+          const looksRight = /^[0-9a-f]{32}$/i.test(config.cfTurnKeyId);
+          const hint = r.status === 404 ? `Cloudflare doesn't know this TURN key ID (it is ${looksRight ? '' : 'not '}a 32-character hex ID like Cloudflare's)`
+            : r.status === 401 || r.status === 403 ? 'the API token was refused; it must be the TURN key\'s own token' : '';
+          return { servers: [], provider: 'Cloudflare', detail: `credential request failed with HTTP ${r.status}${hint ? `: ${hint}` : ''}` };
+        }
         const servers = turnOnly((await r.json()).iceServers);
         return { servers, provider: 'Cloudflare', detail: servers.length ? `${countUrls(servers)} relay addresses` : 'answered but sent no relay addresses' };
       } catch (e: any) { return { servers: [], provider: 'Cloudflare', detail: `credential request failed: ${e?.name === 'TimeoutError' ? 'timed out' : 'network error'}` }; }
