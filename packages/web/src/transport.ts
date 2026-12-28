@@ -62,6 +62,9 @@ function practiceTables(): TableSettings[] {
   const min = teenPattiMinStack(boot, chaalLimit, potLimit);
   return [
     { id: 'practice-tp', name: 'Practice · Teen Patti', game: 'teenpatti', maxSeats: 5, isPrivate: false, bots: 4, boot, chaalLimit, potLimit, minBuyIn: min, maxBuyIn: min * 3 },
+    { id: 'practice-muflis', name: 'Practice · Muflis', game: 'teenpatti', variant: 'muflis', maxSeats: 5, isPrivate: false, bots: 4, boot, chaalLimit, potLimit, minBuyIn: min, maxBuyIn: min * 3 },
+    { id: 'practice-ak47', name: 'Practice · AK47', game: 'teenpatti', variant: 'ak47', maxSeats: 5, isPrivate: false, bots: 4, boot, chaalLimit, potLimit, minBuyIn: min, maxBuyIn: min * 3 },
+    { id: 'practice-joker', name: 'Practice · Joker', game: 'teenpatti', variant: 'joker', maxSeats: 5, isPrivate: false, bots: 4, boot, chaalLimit, potLimit, minBuyIn: min, maxBuyIn: min * 3 },
     { id: 'practice-he', name: "Practice · Hold'em", game: 'holdem', maxSeats: 6, isPrivate: false, bots: 4, smallBlind: 10, bigBlind: 20, minBuyIn: 800, maxBuyIn: 4000 },
   ];
 }

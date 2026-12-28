@@ -1,5 +1,5 @@
 import {
-  HoldemHand, HoldemAction, TeenPattiHand, TPAction, evaluateBest, evaluateTeenPatti, newDeck, Card,
+  HoldemHand, HoldemAction, TeenPattiHand, TPAction, evaluateBest, evaluateTeenPattiVariant, newDeck, Card,
 } from '@cc/engine';
 
 const rand = Math.random;
@@ -62,19 +62,25 @@ export function holdemBotAction(hand: HoldemHand, id: string): HoldemAction {
   return { type: 'fold' };
 }
 
-let tpSorted: number[] | null = null;
-/** Fraction of all 3-card hands this hand beats or ties. */
-export function teenPattiPercentile(cards: Card[]): number {
-  if (!tpSorted) {
+/** Every 3-card hand's value in a mode, sorted, built once per mode (and per joker rank). */
+const tpSorted = new Map<string, number[]>();
+/** Fraction of all 3-card hands this hand beats or ties, in the hand's mode. */
+export function teenPattiPercentile(cards: Card[], hand?: TeenPattiHand): number {
+  const variant = hand?.variant ?? 'classic';
+  const jokerCard = hand?.jokerCard ?? null;
+  const key = variant === 'joker' && jokerCard ? `joker:${jokerCard[0]}` : variant;
+  let sorted = tpSorted.get(key);
+  if (!sorted) {
     const d = newDeck(); const all: number[] = [];
     for (let a = 0; a < 52; a++) for (let b = a + 1; b < 52; b++) for (let c = b + 1; c < 52; c++)
-      all.push(evaluateTeenPatti([d[a], d[b], d[c]]).score);
-    tpSorted = all.sort((x, y) => x - y);
+      all.push(evaluateTeenPattiVariant([d[a], d[b], d[c]], { variant, jokerCard }).score);
+    sorted = all.sort((x, y) => x - y);
+    tpSorted.set(key, sorted);
   }
-  const s = evaluateTeenPatti(cards).score;
-  let lo = 0; let hi = tpSorted.length;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (tpSorted[mid] <= s) lo = mid + 1; else hi = mid; }
-  return lo / tpSorted.length;
+  const s = evaluateTeenPattiVariant(cards, { variant, jokerCard }).score;
+  let lo = 0; let hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] <= s) lo = mid + 1; else hi = mid; }
+  return lo / sorted.length;
 }
 
 /** Whether a blind bot decides to look at its cards on this turn. */
@@ -96,7 +102,7 @@ export function teenPattiBotAction(hand: TeenPattiHand, id: string): TPAction {
     if (legal.raise && r < 0.25) return { type: 'raise' };
     return { type: 'chaal' };
   }
-  const pct = teenPattiPercentile(me.cards);
+  const pct = teenPattiPercentile(me.cards, hand);
   const win = Math.pow(pct, opps);
   if (legal.show && (pct > 0.8 || (pct > 0.6 && r < 0.4))) return { type: 'show' };
   if (legal.raise && win > 0.55 && r < 0.6) return { type: 'raise' };
@@ -109,5 +115,5 @@ export function teenPattiBotAction(hand: TeenPattiHand, id: string): TPAction {
 
 export function teenPattiBotAcceptsSideShow(hand: TeenPattiHand, id: string): boolean {
   const me = hand.player(id)!;
-  return teenPattiPercentile(me.cards) > 0.55;
+  return teenPattiPercentile(me.cards, hand) > 0.55;
 }

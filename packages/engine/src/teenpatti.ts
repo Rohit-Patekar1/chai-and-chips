@@ -1,5 +1,5 @@
 import { Card, shuffledDeck, RandInt, secureRandInt } from './cards';
-import { evaluateTeenPatti, TeenPattiHandValue } from './teenPattiEval';
+import { evaluateTeenPattiVariant, TeenPattiHandValue, TeenPattiVariant } from './teenPattiEval';
 
 /**
  * Teen Patti rules used here (a common Indian table variant):
@@ -21,6 +21,8 @@ export interface TeenPattiConfig {
   players: { id: string; seat: number; stack: number }[];
   deck?: Card[];
   rand?: RandInt;
+  /** Game mode; classic when left out. */
+  variant?: TeenPattiVariant;
 }
 
 /** Smallest stack that can never run out of chips inside one hand. */
@@ -74,6 +76,9 @@ export class TeenPattiHand {
   lastSideShow: { from: string; to: string; accepted: boolean; loser?: string } | null = null;
   result: TPResult | null = null;
   log: TPLogEntry[] = [];
+  readonly variant: TeenPattiVariant = 'classic';
+  /** Joker mode: the card turned face up; every card of its rank is wild. */
+  readonly jokerCard: Card | null = null;
 
   /** Everything needed to carry this hand on after a server restart, deck included. Keep it server-side only. */
   toState(): Record<string, unknown> { return JSON.parse(JSON.stringify(this)); }
@@ -105,9 +110,17 @@ export class TeenPattiHand {
       const c = deck.shift(); if (!c) throw new Error('Deck exhausted');
       this.players[(this.dealerIndex + k) % n].cards.push(c);
     }
+    this.variant = cfg.variant ?? 'classic';
+    if (this.variant === 'joker') {
+      const j = deck.shift(); if (!j) throw new Error('Deck exhausted');
+      this.jokerCard = j;
+    }
     for (const p of this.players) this.put(p, this.boot, 'boot');
     this.toAct = (this.dealerIndex + 1) % n;
   }
+
+  /** A hand's value in this table's mode (higher wins). */
+  value(cards: Card[]): TeenPattiHandValue { return evaluateTeenPattiVariant(cards, { variant: this.variant, jokerCard: this.jokerCard }); }
 
   get pot(): number { return this.players.reduce((s, p) => s + p.total, 0); }
   get isOver(): boolean { return this.result !== null; }
@@ -221,7 +234,7 @@ export class TeenPattiHand {
       this.advance(fromIndex);
       return;
     }
-    const a = evaluateTeenPatti(from.cards).score; const b = evaluateTeenPatti(to.cards).score;
+    const a = this.value(from.cards).score; const b = this.value(to.cards).score;
     const loser = a > b ? to : from; // tie: the player who asked packs
     loser.packed = true;
     this.lastSideShow = { from: from.id, to: to.id, accepted: true, loser: loser.id };
@@ -247,7 +260,7 @@ export class TeenPattiHand {
     const vals = new Map<string, TeenPattiHandValue>();
     const revealed: TPResult['revealed'] = {};
     for (const p of players) {
-      const v = evaluateTeenPatti(p.cards); vals.set(p.id, v);
+      const v = this.value(p.cards); vals.set(p.id, v);
       revealed[p.id] = { cards: p.cards.slice(), handName: v.name };
     }
     let best = -1; let winners: TPPlayer[] = [];

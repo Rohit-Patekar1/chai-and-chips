@@ -1,5 +1,5 @@
 import {
-  HoldemHand, TeenPattiHand, HoldemAction, TPAction, teenPattiMinStack, Card,
+  HoldemHand, TeenPattiHand, HoldemAction, TPAction, teenPattiMinStack, Card, TeenPattiVariant,
 } from '@cc/engine';
 import {
   BOT_NAMES, holdemBotAction, teenPattiBotAction, teenPattiBotAcceptsSideShow, teenPattiBotWantsToSee,
@@ -24,6 +24,8 @@ export interface TableSettings {
   boot?: number;
   chaalLimit?: number;
   potLimit?: number;
+  /** Teen Patti mode: classic, muflis (lowest wins), ak47 or joker. Classic when left out. */
+  variant?: TeenPattiVariant;
   minBuyIn: number;
   maxBuyIn: number;
 }
@@ -123,6 +125,8 @@ export interface TableView {
     toActSeat: number | null; deadline: number | null; turnMs: number;
     pendingSideShow: { fromSeat: number; toSeat: number } | null;
     lastSideShow: { fromSeat: number; toSeat: number; accepted: boolean; loserSeat: number | null } | null;
+    /** Joker mode: the face-up card whose rank is wild. */
+    joker: Card | null;
   };
   you: {
     userId: string; seat: number | null; sittingOut: boolean; pendingTopUp: number; autoTopUp: boolean;
@@ -516,7 +520,7 @@ export class Table {
     if (this.s.game === 'holdem') {
       this.hand = new HoldemHand({ smallBlind: this.s.smallBlind!, bigBlind: this.s.bigBlind!, buttonSeat: next, players: input });
     } else {
-      this.hand = new TeenPattiHand({ boot: this.s.boot!, chaalLimit: this.s.chaalLimit!, potLimit: this.s.potLimit!, dealerSeat: next, players: input });
+      this.hand = new TeenPattiHand({ boot: this.s.boot!, chaalLimit: this.s.chaalLimit!, potLimit: this.s.potLimit!, dealerSeat: next, players: input, variant: this.s.variant ?? 'classic' });
     }
     this.phase = 'playing';
     this.lastActivity = Date.now();
@@ -711,6 +715,7 @@ export class Table {
     for (const p of h.players) { const seat = this.findSeat(p.id); if (seat) seat.stack = p.stack; }
     const summary = {
       game: this.s.game, table: this.s.name, handNo: this.handNo, pot, reason,
+      variant: isHoldem ? undefined : (h as TeenPattiHand).variant, joker: isHoldem ? undefined : (h as TeenPattiHand).jokerCard,
       board: isHoldem ? (h as HoldemHand).board : [],
       players: h.players.map((p) => ({
         userId: p.id, name: nameOf(p.id), seat: p.seat, net: net[p.id], won: winnersSet.has(p.id),
@@ -859,6 +864,7 @@ export class Table {
     return {
       id: this.s.id, name: this.s.name, game: this.s.game, isPrivate: this.s.isPrivate,
       stakes: this.s.game === 'holdem' ? `${this.s.smallBlind}/${this.s.bigBlind}` : `Boot ${this.s.boot}`,
+      variant: this.s.game === 'teenpatti' ? this.s.variant ?? 'classic' : null,
       minBuyIn: this.s.minBuyIn, maxBuyIn: this.s.maxBuyIn,
       players: this.players().length, humans: this.humans().length, maxSeats: this.s.maxSeats,
     };
@@ -910,6 +916,7 @@ export class Table {
         turnMs: this.turnMs,
         pendingSideShow: pss ? { fromSeat: seatNo(pss.from)!, toSeat: seatNo(pss.to)! } : null,
         lastSideShow: lss ? { fromSeat: seatNo(lss.from)!, toSeat: seatNo(lss.to)!, accepted: lss.accepted, loserSeat: seatNo(lss.loser) } : null,
+        joker: tp ? tp.jokerCard : null,
       };
     }
     let sideShowAsk: TableView['you']['sideShowAsk'] = null;
@@ -922,7 +929,7 @@ export class Table {
       id: this.s.id, name: this.s.name, game: this.s.game, isPrivate: this.s.isPrivate, code: this.s.code ?? null,
       settings: {
         maxSeats: this.s.maxSeats, bots: this.s.bots, smallBlind: this.s.smallBlind, bigBlind: this.s.bigBlind,
-        boot: this.s.boot, chaalLimit: this.s.chaalLimit, potLimit: this.s.potLimit, minBuyIn: this.s.minBuyIn,
+        boot: this.s.boot, chaalLimit: this.s.chaalLimit, potLimit: this.s.potLimit, variant: this.s.variant ?? 'classic', minBuyIn: this.s.minBuyIn,
         maxBuyIn: this.s.maxBuyIn, turnSeconds: this.t.turnSeconds, minStack: this.minStack,
       },
       serverNow: Date.now(),

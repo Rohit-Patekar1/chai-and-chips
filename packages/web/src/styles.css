@@ -437,3 +437,18 @@ input[type=range] { width: 100%; accent-color: var(--gold); }
   background: #e0a33a; color: #1d1405; box-shadow: 0 1px 4px rgba(0,0,0,.5); z-index: 3;
 }
 .peer-warn .icon { width: 12px; height: 12px; }
+
+/* Teen Patti modes */
+.mode-badge { margin-left: 6px; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .02em;
+  background: rgba(160, 110, 255, .18); color: #cdb4ff; border: 1px solid rgba(160, 110, 255, .4); }
+.mode-help { margin: -4px 0 8px; font-size: 12px; line-height: 1.35; }
+.joker-card { display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 4px; border-radius: 12px;
+  background: rgba(20, 12, 36, .72); border: 1px solid rgba(205, 180, 255, .45); box-shadow: 0 0 14px rgba(160, 110, 255, .35); }
+.joker-card span { display: flex; flex-direction: column; line-height: 1.1; }
+.joker-card small { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: #cdb4ff; }
+.joker-card b { font-size: 13px; color: #fff; }
+.portrait .joker-card .card-sm { width: 7cqw; height: 10cqw; font-size: 3cqw; }
+.card-wild { position: relative; }
+.card-wild::after { content: 'WILD'; position: absolute; left: 50%; top: -9px; transform: translateX(-50%); z-index: 2;
+  font-size: 9px; font-weight: 800; letter-spacing: .08em; padding: 1px 5px; border-radius: 6px; background: #8b5cf6; color: #fff; }
+.card-wild .card-face { box-shadow: 0 0 0 2px #a78bfa, 0 0 12px rgba(167, 139, 250, .6); }

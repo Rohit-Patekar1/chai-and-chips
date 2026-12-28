@@ -97,7 +97,7 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
           <div className="table-grid">
             {tables.map((t) => (
               <button key={t.id} className={`table-card g-${t.game}`} onClick={() => onOpen(t.id)}>
-                <div className="tc-top"><span className={`game-badge ${t.game}`}>{GAME_NAME[t.game]}</span><span className="tc-seats">{t.players}/{t.maxSeats}</span></div>
+                <div className="tc-top"><span className={`game-badge ${t.game}`}>{GAME_NAME[t.game]}</span>{t.variant && t.variant !== 'classic' && <span className="mode-badge">{MODE_NAME[t.variant]}</span>}<span className="tc-seats">{t.players}/{t.maxSeats}</span></div>
                 <div className="tc-name">{t.name}</div>
                 <div className="tc-stakes">{t.stakes}</div>
                 <div className="tc-foot">
@@ -122,16 +122,25 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
   );
 }
 
+const MODE_HELP: Record<string, string> = {
+  classic: 'Normal rankings: trail is the best hand.',
+  muflis: 'Lowball: the rankings turn over and the lowest hand wins. 5-3-2 of mixed suits is the best hand.',
+  ak47: 'Every Ace, King, Four and Seven is wild and counts as whatever card helps you most.',
+  joker: 'One card is turned face up after the deal. Every card of its rank is wild.',
+};
+const MODE_NAME: Record<string, string> = { classic: 'Classic', muflis: 'Muflis', ak47: 'AK47', joker: 'Joker' };
+
 function PrivateGame({ transport, onOpen, toast }: { transport: Transport; onOpen: (id: string) => void; toast: (t: string, k?: any) => void }) {
   const [game, setGame] = useState<'teenpatti' | 'holdem'>('teenpatti');
   const [boot, setBoot] = useState(10);
+  const [variant, setVariant] = useState<'classic' | 'muflis' | 'ak47' | 'joker'>('classic');
   const [bb, setBb] = useState(20);
   const [bots, setBots] = useState(false);
   const [name, setName] = useState('Friday night game');
   const [code, setCode] = useState('');
   const create = async () => {
     try {
-      const r = await transport.emit<{ tableId: string; code: string }>('table:create', { game, boot, bigBlind: bb, bots, name });
+      const r = await transport.emit<{ tableId: string; code: string }>('table:create', { game, boot, bigBlind: bb, bots, name, variant });
       toast(`Table ready. Code ${r.code}`, 'ok');
       onOpen(r.tableId);
     } catch (e: any) { toast(e.message, 'error'); }
@@ -153,7 +162,16 @@ function PrivateGame({ transport, onOpen, toast }: { transport: Transport; onOpe
         </div>
         <label>Table name<input value={name} maxLength={24} onChange={(e) => setName(e.target.value)} /></label>
         {game === 'teenpatti'
-          ? <label>Boot<select value={boot} onChange={(e) => setBoot(Number(e.target.value))}>{[5, 10, 25, 50, 100, 250].map((b) => <option key={b} value={b}>{b} (buy-in from {short(b * 512 + b * 64 + b)})</option>)}</select></label>
+          ? <>
+            <label>Mode<select value={variant} onChange={(e) => setVariant(e.target.value as any)}>
+              <option value="classic">Classic</option>
+              <option value="muflis">Muflis (lowest hand wins)</option>
+              <option value="ak47">AK47 (A, K, 4, 7 are wild)</option>
+              <option value="joker">Joker (a face-up card makes its rank wild)</option>
+            </select></label>
+            <p className="muted small mode-help">{MODE_HELP[variant]}</p>
+            <label>Boot<select value={boot} onChange={(e) => setBoot(Number(e.target.value))}>{[5, 10, 25, 50, 100, 250].map((b) => <option key={b} value={b}>{b} (buy-in from {short(b * 512 + b * 64 + b)})</option>)}</select></label>
+          </>
           : <label>Blinds<select value={bb} onChange={(e) => setBb(Number(e.target.value))}>{[10, 20, 50, 100, 200, 500].map((b) => <option key={b} value={b}>{b / 2}/{b} (buy-in {short(b * 40)}–{short(b * 200)})</option>)}</select></label>}
         <label className="check"><input type="checkbox" checked={bots} onChange={(e) => setBots(e.target.checked)} /> Fill empty seats with bots</label>
         <button className="btn gold" onClick={create}>Create table</button>
@@ -260,6 +278,7 @@ function Rules() {
           <li>When the pot reaches the pot limit, everyone left shows and the best hand wins.</li>
         </ol>
         <p className="rank-list">Trail (three of a kind) › Pure sequence › Sequence › Color › Pair › High card. A‑K‑Q is the top sequence, then A‑2‑3.</p>
+        <p className="rank-list"><b>Modes</b> for private tables: <b>Muflis</b>, the lowest hand wins. <b>AK47</b>, every A, K, 4 and 7 is wild. <b>Joker</b>, one card is turned face up and its rank is wild. A wild card counts as whatever card helps you most.</p>
       </div>
       <div className="panel">
         <h3>Texas Hold’em</h3>

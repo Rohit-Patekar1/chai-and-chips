@@ -8,7 +8,7 @@ import { ChipStack } from './Chips';
 import { fmt, short, ACTION_LABEL, GAME_NAME } from '../format';
 import { sfx, isMuted, setMuted } from '../sound';
 import { Modal, useToasts, Icon } from './ui';
-import { evaluateBest, evaluateTeenPatti } from '@cc/engine';
+import { evaluateBest, evaluateTeenPattiVariant, wildRanks, rankOf, TEEN_PATTI_VARIANT_NAMES } from '@cc/engine';
 
 interface Props { transport: Transport; user: User; tableId: string; wallet: number | null; onExit: () => void }
 
@@ -42,6 +42,9 @@ function seatPositions(n: number, mySeat: number | null, landscape: boolean) {
     };
   });
 }
+
+const RANK_NAMES: Record<string, string> = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: 'Ten', '9': 'Nine', '8': 'Eight', '7': 'Seven', '6': 'Six', '5': 'Five', '4': 'Four', '3': 'Three', '2': 'Two' };
+const rankName = (c: string) => RANK_NAMES[c[0]] ?? c[0];
 
 export function TableScreen({ transport, user, tableId, wallet, onExit }: Props) {
   const [view, setView] = useState<TableView | null>(null);
@@ -149,6 +152,8 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const winners = new Set(view.result?.winners.map((w) => w.seat) ?? []);
   const stakes = isHoldem ? `Blinds ${fmt(view.settings.smallBlind)}/${fmt(view.settings.bigBlind)}` : `Boot ${fmt(view.settings.boot)} · Pot limit ${short(view.settings.potLimit!)}`;
   const seatedAnywhere = view.you.seat !== null;
+  const variant = view.settings.variant ?? 'classic';
+  const wild = isHoldem ? [] : wildRanks({ variant, jokerCard: hand?.joker ?? null });
 
   const openSeat = (seat: number) => {
     if (seatedAnywhere) return;
@@ -242,7 +247,10 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   let myHandLabel = '';
   try {
     if (myCards && me?.inHand && !me.folded) {
-      if (!isHoldem && myCards.length === 3) myHandLabel = evaluateTeenPatti(myCards).name;
+      if (!isHoldem && myCards.length === 3) {
+        const v = evaluateTeenPattiVariant(myCards, { variant: view.settings.variant ?? 'classic', jokerCard: hand?.joker ?? null });
+        myHandLabel = view.settings.variant === 'muflis' ? `${v.name} (low wins)` : v.name;
+      }
       else if (isHoldem && hand && hand.board.length >= 3) myHandLabel = evaluateBest([...myCards, ...hand.board]).name;
       else if (isHoldem && myCards.length === 2) myHandLabel = myCards[0][0] === myCards[1][0] ? 'Pocket pair' : myCards[0][1] === myCards[1][1] ? 'Suited' : '';
     }
@@ -289,7 +297,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
           <div className="felt-inner">
             <div className="felt-texture" />
             <div className="bet-line" />
-            <div className="felt-logo"><b>{isHoldem ? "Texas Hold'em" : 'Teen Patti'}</b><span>{stakes}</span></div>
+            <div className="felt-logo"><b>{isHoldem ? "Texas Hold'em" : variant !== 'classic' ? `Teen Patti · ${TEEN_PATTI_VARIANT_NAMES[variant]}` : 'Teen Patti'}</b><span>{stakes}</span></div>
             <div className="center">
               {hand && isHoldem && (
                 <div className="board">
@@ -299,7 +307,12 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
                 </div>
               )}
               {hand && (hand.pot > 0 || !isHoldem) && <div className="pot" key={`pot${view.handNo}`}><ChipStack amount={hand.pot || 0} label={false} className="big" /><span><small>Pot</small><b>{fmt(hand.pot)}</b></span></div>}
-              {hand && !isHoldem && <div className="stake">Stake {fmt(hand.stake)} · Chaal {fmt(hand.stake * 2)}</div>}
+              {hand && !isHoldem && hand.joker && (
+                <div className="joker-card" title={`Every ${rankName(hand.joker)} is wild this hand`}>
+                  <Card card={hand.joker} size="sm" glow={false} /><span><small>Joker</small><b>{rankName(hand.joker)}s wild</b></span>
+                </div>
+              )}
+              {hand && !isHoldem && <div className="stake">Stake {fmt(hand.stake)} · Chaal {fmt(hand.stake * 2)}{variant === 'muflis' ? ' · Lowest hand wins' : variant === 'ak47' ? ' · A, K, 4, 7 wild' : ''}</div>}
               {!hand && view.phase === 'waiting' && (
                 <div className="waiting">{view.seats.filter(Boolean).length < 2 ? 'Waiting for players…' : 'Next hand is starting…'}</div>
               )}
@@ -334,7 +347,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
         {seatedAnywhere && (
           <div className="dock-row">
             <div className={`my-cards ${me?.folded ? 'folded' : ''}`}>
-              {me?.inHand && (myCards ?? Array(me.cardCount).fill(null)).map((c, k) => <Card key={`${view.handNo}-${k}-${c ?? 'b'}`} card={c} size="lg" delay={k * 80} />)}
+              {me?.inHand && (myCards ?? Array(me.cardCount).fill(null)).map((c, k) => <Card key={`${view.handNo}-${k}-${c ?? 'b'}`} card={c} size="lg" delay={k * 80} wild={!!c && wild.includes(rankOf(c))} />)}
               {me?.inHand && view.you.canSee && (
                 <button className="see-btn" onClick={() => act('tp:see', {}, sfx.card)}><Icon name="eye" /> See cards</button>
               )}

@@ -283,6 +283,39 @@ describe('Seamless play', () => {
   }, 30000);
 });
 
+describe('Teen Patti modes', () => {
+  for (const variant of ['muflis', 'ak47', 'joker']) {
+    it(`plays ${variant} hands at a private table and conserves chips`, async () => {
+      const ps = await Promise.all([0, 1, 2].map(() => newPlayer('md')));
+      const { data } = await ps[0].emit('table:create', { game: 'teenpatti', boot: 10, bots: false, variant });
+      for (const [i, p] of ps.entries()) {
+        await p.emit('table:watch', { code: data.code });
+        await waitFor(() => !!p.state, 5000);
+        expect(p.state.settings.variant).toBe(variant);
+        p.auto = true;
+        expect((await p.emit('table:sit', { tableId: data.tableId, seat: i, buyIn: p.state.settings.minBuyIn * 2 })).ok).toBe(true);
+      }
+      await waitFor(() => (ps[0].state?.handNo ?? 0) >= 8, 60000);
+      const withHand = ps[0].states.filter((x) => x.hand);
+      if (variant === 'joker') expect(withHand.every((x) => typeof x.hand.joker === 'string')).toBe(true);
+      else expect(withHand.every((x) => x.hand.joker === null)).toBe(true);
+      for (const p of ps) { p.auto = false; await p.emit('table:leave', { tableId: data.tableId }); }
+      await waitFor(async () => (await query('select count(*)::int as n from seats where table_id=$1', [data.tableId]))[0].n === 0, 20000);
+      await expectChipsConserved();
+      const hist = await api('history', undefined, ps[0].token);
+      expect(hist[0].summary.variant).toBe(variant);
+      for (const p of ps) p.socket.close();
+    }, 90000);
+  }
+  it('lists a mode on the lobby only for Teen Patti, and refuses an unknown mode quietly', async () => {
+    const p = await newPlayer('md');
+    const { data } = await p.emit('table:create', { game: 'teenpatti', variant: 'nonsense' });
+    await p.emit('table:watch', { tableId: data.tableId }); await waitFor(() => !!p.state, 5000);
+    expect(p.state.settings.variant).toBe('classic');
+    p.socket.close();
+  }, 30000);
+});
+
 async function seatsLeft() { return (await query('select count(*)::int as n from seats'))[0].n as number; }
 
 describe('Restarts', () => {

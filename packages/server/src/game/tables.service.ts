@@ -5,12 +5,12 @@ import { Table, TableSettings, TableError, GameKind, TableView, TableTimings, Ta
 import { StoreService } from '../db/store.service';
 import { DbService } from '../db/db.service';
 import { config } from '../config';
-import { teenPattiMinStack } from '@cc/engine';
+import { teenPattiMinStack, TeenPattiVariant, TEEN_PATTI_VARIANTS, TEEN_PATTI_VARIANT_NAMES } from '@cc/engine';
 
-function tpTable(id: string, name: string, boot: number, bots: number, maxSeats = 5): TableSettings {
+function tpTable(id: string, name: string, boot: number, bots: number, maxSeats = 5, variant: TeenPattiVariant = 'classic'): TableSettings {
   const chaalLimit = boot * 32; const potLimit = boot * 512;
   const min = teenPattiMinStack(boot, chaalLimit, potLimit);
-  return { id, name, game: 'teenpatti', maxSeats, isPrivate: false, bots, boot, chaalLimit, potLimit, minBuyIn: min, maxBuyIn: min * 3 };
+  return { id, name, game: 'teenpatti', maxSeats, isPrivate: false, bots, boot, chaalLimit, potLimit, variant, minBuyIn: min, maxBuyIn: min * 3 };
 }
 function heTable(id: string, name: string, sb: number, bb: number, bots: number, maxSeats = 6): TableSettings {
   return { id, name, game: 'holdem', maxSeats, isPrivate: false, bots, smallBlind: sb, bigBlind: bb, minBuyIn: bb * 40, maxBuyIn: bb * 200 };
@@ -155,7 +155,9 @@ export class TablesService implements OnModuleDestroy {
     } else {
       const bootChoices = [5, 10, 25, 50, 100, 250];
       const boot = bootChoices.includes(Number(opts?.boot)) ? Number(opts.boot) : 10;
-      s = tpTable(id, `${String(opts?.name || 'Private game').slice(0, 24)}`, boot, bots, Number(opts?.maxSeats) === 7 ? 7 : 5);
+      const variant: TeenPattiVariant = TEEN_PATTI_VARIANTS.includes(opts?.variant) ? opts.variant : 'classic';
+      const fallback = variant === 'classic' ? 'Private game' : `${TEEN_PATTI_VARIANT_NAMES[variant]} game`;
+      s = tpTable(id, `${String(opts?.name || fallback).slice(0, 24)}`, boot, bots, Number(opts?.maxSeats) === 7 ? 7 : 5, variant);
     }
     s.isPrivate = true; s.code = code; s.ownerId = user.id;
     const t = this.create(s);
