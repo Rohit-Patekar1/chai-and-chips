@@ -4,6 +4,8 @@ import { DbService } from './db.service';
 
 export class GameError extends Error {}
 
+export interface SavedTable { tableId: string; version: number; state: any }
+
 export interface HandRecord {
   tableId: string;
   tableName: string;
@@ -65,10 +67,45 @@ export class StoreService {
     });
   }
 
-  /** Save a finished hand and every human player's new stack atomically. */
-  async recordHand(h: HandRecord): Promise<string | null> {
-    if (!h.players.length) return null;
+  /** Save a table's state for restarts. A save never replaces a newer one. */
+  async saveTableState(s: SavedTable, c?: PoolClient) {
+    const sql = `insert into table_state(table_id, version, state) values ($1,$2,$3)
+      on conflict (table_id) do update set version=excluded.version, state=excluded.state, updated_at=now()
+      where table_state.version < excluded.version`;
+    const params = [s.tableId, s.version, JSON.stringify(s.state)];
+    if (c) await c.query(sql, params); else await this.db.query(sql, params);
+  }
+
+  async deleteTableState(tableId: string) {
+    await this.db.query('delete from table_state where table_id=$1', [tableId]);
+  }
+
+  async loadTableStates(): Promise<SavedTable[]> {
+    const r = await this.db.query('select table_id, version, state from table_state');
+    return r.rows.map((x) => ({ tableId: x.table_id, version: Number(x.version), state: x.state }));
+  }
+
+  /** Who holds chips on a seat right now, by user. */
+  async seatRows(): Promise<Map<string, { tableId: string; stack: number }>> {
+    const r = await this.db.query('select user_id, table_id, stack from seats');
+    return new Map(r.rows.map((x) => [String(x.user_id), { tableId: x.table_id, stack: Number(x.stack) }]));
+  }
+
+  /** Return one seat's chips to the wallet after a restart found no table holding it. */
+  async refundSeat(userId: string) {
+    await this.db.tx(async (c) => {
+      const del = await c.query('delete from seats where user_id=$1 returning stack, table_id', [userId]);
+      if (!del.rowCount) return;
+      await c.query('update users set chips = chips + $2 where id=$1', [userId, del.rows[0].stack]);
+      await this.ledger(c, userId, Number(del.rows[0].stack), 'restart-refund', del.rows[0].table_id);
+    });
+  }
+
+  /** Save a finished hand, every human player's new stack and (optionally) the table's state, atomically. */
+  async recordHand(h: HandRecord, saved?: SavedTable): Promise<string | null> {
+    if (!h.players.length) { if (saved) await this.saveTableState(saved); return null; }
     return this.db.tx(async (c) => {
+      if (saved) await this.saveTableState(saved, c);
       const r = await c.query('insert into hands(table_id, table_name, game, started_at, summary) values ($1,$2,$3,$4,$5) returning id',
         [h.tableId, h.tableName, h.game, h.startedAt, JSON.stringify(h.summary)]);
       const handId = String(r.rows[0].id);
@@ -78,18 +115,6 @@ export class StoreService {
           [handId, p.userId, h.game, p.net, p.won, h.pot]);
       }
       return handId;
-    });
-  }
-
-  /** After a crash or restart, any chips left on seats go back to wallets. A hand in progress is void. */
-  async recoverSeats(): Promise<number> {
-    return this.db.tx(async (c) => {
-      const rows = await c.query('delete from seats returning user_id, stack, table_id');
-      for (const row of rows.rows) {
-        await c.query('update users set chips = chips + $2 where id=$1', [row.user_id, row.stack]);
-        await this.ledger(c, String(row.user_id), Number(row.stack), 'restart-refund', row.table_id);
-      }
-      return rows.rowCount ?? 0;
     });
   }
 

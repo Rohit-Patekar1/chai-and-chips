@@ -34,6 +34,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   private user(s: Socket): AuthUser { return s.data.user; }
 
+  /** Game messages wait until the tables are back after a restart. */
+  private async ack(fn: () => unknown) { await this.tables.whenReady(); return ack(fn); }
+
   async handleConnection(s: Socket) {
     try {
       s.data.user = this.auth.verify(s.handshake.auth?.token);
@@ -44,6 +47,8 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     }
     const u = this.user(s);
     s.join(`user:${u.id}`);
+    await this.tables.whenReady();
+    if (!s.connected) return;
     const seat = this.tables.seatOf(u.id);
     if (seat) {
       // Reconnected: mark connected and send the full table state.
@@ -69,12 +74,12 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('lobby:subscribe')
   lobby(@ConnectedSocket() s: Socket) {
-    return ack(() => { s.join('lobby'); return this.tables.lobby(); });
+    return this.ack(() => { s.join('lobby'); return this.tables.lobby(); });
   }
 
   @SubscribeMessage('table:watch')
   watch(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const t = b?.code ? this.tables.byCode(b.code) : this.tables.get(b?.tableId);
       const prev = this.watching.get(s.id);
       if (prev && prev !== t.s.id) { this.leaveRtc(s); try { this.tables.get(prev).unwatch(this.user(s).id); } catch { /* gone */ } }
@@ -87,7 +92,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('table:unwatch')
   unwatch(@ConnectedSocket() s: Socket) {
-    return ack(() => {
+    return this.ack(() => {
       const id = this.watching.get(s.id);
       this.leaveRtc(s);
       this.watching.delete(s.id);
@@ -97,7 +102,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('table:create')
   create(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const t = this.tables.createPrivate(this.user(s), b);
       return { tableId: t.s.id, code: t.s.code };
     });
@@ -105,52 +110,52 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('table:sit')
   sit(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.sit(this.user(s), b?.tableId, b?.seat, b?.buyIn));
+    return this.ack(() => this.tables.sit(this.user(s), b?.tableId, b?.seat, b?.buyIn));
   }
 
   @SubscribeMessage('table:leave')
   leaveTable(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).leave(this.user(s).id));
+    return this.ack(() => this.tables.get(b?.tableId).leave(this.user(s).id));
   }
 
   @SubscribeMessage('table:sitout')
   sitOut(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).setSittingOut(this.user(s).id, !!b?.out));
+    return this.ack(() => this.tables.get(b?.tableId).setSittingOut(this.user(s).id, !!b?.out));
   }
 
   @SubscribeMessage('table:topup')
   topUp(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).topUp(this.user(s).id, Number(b?.amount)));
+    return this.ack(() => this.tables.get(b?.tableId).topUp(this.user(s).id, Number(b?.amount)));
   }
 
   @SubscribeMessage('table:autotopup')
   autoTopUp(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).setAutoTopUp(this.user(s).id, !!b?.on));
+    return this.ack(() => this.tables.get(b?.tableId).setAutoTopUp(this.user(s).id, !!b?.on));
   }
 
   @SubscribeMessage('holdem:act')
   holdem(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).holdemAction(this.user(s).id, { type: b?.type, amount: b?.amount }));
+    return this.ack(() => this.tables.get(b?.tableId).holdemAction(this.user(s).id, { type: b?.type, amount: b?.amount }));
   }
 
   @SubscribeMessage('tp:act')
   tp(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).teenPattiAction(this.user(s).id, { type: b?.type }));
+    return this.ack(() => this.tables.get(b?.tableId).teenPattiAction(this.user(s).id, { type: b?.type }));
   }
 
   @SubscribeMessage('tp:see')
   see(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).teenPattiSee(this.user(s).id));
+    return this.ack(() => this.tables.get(b?.tableId).teenPattiSee(this.user(s).id));
   }
 
   @SubscribeMessage('tp:sideshow-answer')
   sideShow(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => this.tables.get(b?.tableId).teenPattiSideShowAnswer(this.user(s).id, !!b?.accept));
+    return this.ack(() => this.tables.get(b?.tableId).teenPattiSideShowAnswer(this.user(s).id, !!b?.accept));
   }
 
   @SubscribeMessage('chat:send')
   chat(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const u = this.user(s);
       const last = this.lastChat.get(u.id) ?? 0;
       if (Date.now() - last < 700) throw new TableError('Slow down a little');
@@ -163,7 +168,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('rtc:join')
   rtcJoin(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const u = this.user(s);
       const tableId = this.watching.get(s.id);
       if (!tableId || tableId !== b?.tableId) throw new TableError('Open the table first');
@@ -186,7 +191,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('rtc:signal')
   rtcSignal(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const u = this.user(s);
       const room = this.rtc.get(s.data.rtcTable);
       const from = room?.get(u.id);
@@ -201,7 +206,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('rtc:state')
   rtcState(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
-    return ack(() => {
+    return this.ack(() => {
       const u = this.user(s);
       const room = this.rtc.get(s.data.rtcTable);
       const me = room?.get(u.id);
@@ -212,7 +217,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   @SubscribeMessage('rtc:leave')
-  rtcLeave(@ConnectedSocket() s: Socket) { return ack(() => this.leaveRtc(s)); }
+  rtcLeave(@ConnectedSocket() s: Socket) { return this.ack(() => this.leaveRtc(s)); }
 
   private leaveRtc(s: Socket) {
     const tableId = s.data.rtcTable as string | undefined;

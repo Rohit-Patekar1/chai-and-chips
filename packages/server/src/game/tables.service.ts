@@ -1,8 +1,9 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { Server } from 'socket.io';
-import { Table, TableSettings, TableError, GameKind, TableView } from './table';
+import { Table, TableSettings, TableError, GameKind, TableView, TableTimings, TableEnv, SavedState } from './table';
 import { StoreService } from '../db/store.service';
+import { DbService } from '../db/db.service';
 import { config } from '../config';
 import { teenPattiMinStack } from '@cc/engine';
 
@@ -22,40 +23,92 @@ export class TablesService implements OnModuleDestroy {
   private userTable = new Map<string, string>(); // userId -> table where seated
   private server: Server | null = null;
   private lobbyTimer: NodeJS.Timeout | null = null;
-  private sweepTimer: NodeJS.Timeout;
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private releaseLock: (() => Promise<void>) | null = null;
+  private readyResolve!: () => void;
+  /** Settles once the saved tables are back; game messages wait for it. */
+  readonly ready = new Promise<void>((r) => { this.readyResolve = r; });
+  private isReady = false;
 
-  constructor(private readonly store: StoreService) {
-    for (const s of [
+  constructor(private readonly store: StoreService, private readonly db: DbService) {}
+
+  private static publicTables(): TableSettings[] {
+    return [
       tpTable('tp-chai', 'Chai Corner', 10, 3),
       tpTable('tp-royal', 'Royal Patti', 100, 3),
       heTable('he-casual', 'Casual Hold\'em', 5, 10, 3),
       heTable('he-highroller', 'High Roller Hold\'em', 50, 100, 3),
-    ]) this.create(s);
-    this.sweepTimer = setInterval(() => this.sweep(), 15000);
+    ];
   }
+
+  /**
+   * Bring the tables back after a start or restart: wait until no other server runs them, load every
+   * saved table (hands in progress included), match seats to the chips the database holds, return chips
+   * nobody holds, and start the clocks again.
+   */
+  async init() {
+    this.releaseLock = await this.db.acquireTablesLock();
+    const saved = new Map((await this.store.loadTableStates()).map((x) => [x.tableId, x] as const));
+    const rows = await this.store.seatRows();
+    const restored: Table[] = [];
+    for (const s of TablesService.publicTables()) {
+      const snap = saved.get(s.id);
+      restored.push(snap ? this.adopt(Table.fromSaved(snap, this.timings(), this.env(s.id), s)) : this.create(s));
+      saved.delete(s.id);
+    }
+    for (const snap of saved.values()) {
+      if (!snap.state?.settings?.isPrivate) { await this.store.deleteTableState(snap.tableId); continue; }
+      restored.push(this.adopt(Table.fromSaved(snap, this.timings(), this.env(snap.tableId))));
+    }
+    const seated = new Set<string>();
+    let hands = 0;
+    for (const t of restored) {
+      for (const u of t.reconcile(rows)) { seated.add(u); this.userTable.set(u, t.s.id); }
+      if (t.handInProgress) hands++;
+    }
+    let refunded = 0;
+    for (const userId of rows.keys()) if (!seated.has(userId)) { await this.store.refundSeat(userId); refunded++; }
+    for (const t of restored) await t.resume().catch((e) => this.log.warn(`resume ${t.s.id}: ${e.message}`));
+    this.sweepTimer = setInterval(() => this.sweep(), 15000);
+    this.isReady = true;
+    this.readyResolve();
+    this.log.log(`Tables ready: ${restored.length} tables, ${seated.size} people seated, ${hands} hands carried on${refunded ? `, ${refunded} seats refunded` : ''}`);
+  }
+
+  whenReady() { return this.ready; }
 
   attach(server: Server) { this.server = server; }
 
   count() { return this.tables.size; }
 
-  private create(s: TableSettings): Table {
-    const t = new Table(s, {
+  private timings(): TableTimings {
+    return {
       turnSeconds: config.turnSeconds, sideShowSeconds: config.sideShowSeconds, betweenHandsMs: config.betweenHandsMs,
       disconnectGraceMs: config.disconnectGraceMs, botThinkMinMs: config.botThinkMinMs, botThinkMaxMs: config.botThinkMaxMs,
       botsEnabled: config.botsEnabled,
-    }, {
+    };
+  }
+
+  private adopt(t: Table): Table { this.tables.set(t.s.id, t); return t; }
+
+  private create(s: TableSettings): Table {
+    return this.adopt(new Table(s, this.timings(), this.env(s.id)));
+  }
+
+  private env(tableId: string): TableEnv {
+    return {
       sit: (u, tid, b) => this.store.sit(u, tid, b),
       topUp: (u, a) => this.store.topUp(u, a),
       cashOut: (u, st, tid) => this.store.cashOut(u, st, tid),
-      recordHand: (h) => this.store.recordHand(h),
+      recordHand: (h, saved: SavedState) => this.store.recordHand(h, saved),
+      saveState: (saved: SavedState) => this.store.saveTableState(saved),
+      deleteState: (id) => this.store.deleteTableState(id),
       emitView: (u, v: TableView) => this.server?.to(`user:${u}`).emit('table:state', v),
       walletChanged: (u) => this.pushWallet(u),
       changed: () => this.lobbyChanged(),
-      released: (u) => { if (this.userTable.get(u) === s.id) this.userTable.delete(u); },
-      log: (m) => this.log.warn(`[${s.id}] ${m}`),
-    });
-    this.tables.set(s.id, t);
-    return t;
+      released: (u) => { if (this.userTable.get(u) === tableId) this.userTable.delete(u); },
+      log: (m) => this.log.warn(`[${tableId}] ${m}`),
+    };
   }
 
   get(id: unknown): Table {
@@ -139,8 +192,12 @@ export class TablesService implements OnModuleDestroy {
     }
   }
 
+  /** Shutting down (usually a redeploy): save every table as it stands and keep every seat for the next server. */
   async onModuleDestroy() {
-    clearInterval(this.sweepTimer);
-    for (const t of this.tables.values()) await t.close().catch(() => undefined);
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (!this.isReady) { await this.releaseLock?.(); return; }
+    await Promise.all([...this.tables.values()].map((t) => t.freeze().catch((e) => this.log.warn(`freeze ${t.s.id}: ${e.message}`))));
+    this.log.log(`Saved ${this.tables.size} tables for the restart`);
+    await this.releaseLock?.();
   }
 }

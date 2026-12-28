@@ -81,6 +81,16 @@ export class HoldemHand {
   bbIndex: number;
   private deck: Card[];
 
+  /** Everything needed to carry this hand on after a server restart, deck included. Keep it server-side only. */
+  toState(): Record<string, unknown> { return JSON.parse(JSON.stringify(this)); }
+
+  /** Rebuild a hand saved with toState(); play continues exactly where it stopped. */
+  static fromState(state: Record<string, unknown>): HoldemHand {
+    const h = Object.create(HoldemHand.prototype) as HoldemHand;
+    Object.assign(h, JSON.parse(JSON.stringify(state)));
+    return h;
+  }
+
   constructor(cfg: HoldemConfig) {
     if (cfg.players.length < 2) throw new Error('Need at least 2 players');
     if (!(cfg.smallBlind > 0 && cfg.bigBlind >= cfg.smallBlind)) throw new Error('Bad blinds');

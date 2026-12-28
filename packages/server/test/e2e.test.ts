@@ -133,7 +133,7 @@ async function query(sql: string, params: unknown[] = []) {
 }
 
 beforeAll(async () => {
-  try { execSync(`psql "${DB}" -c "drop table if exists hand_players, hands, ledger, seats, users cascade"`, { stdio: 'ignore' }); } catch { /* fresh db */ }
+  try { execSync(`psql "${DB}" -c "drop table if exists hand_players, hands, ledger, seats, users, table_state cascade"`, { stdio: 'ignore' }); } catch { /* fresh db */ }
   await startServer();
 }, 30000);
 afterAll(async () => { await stopServer(); });
@@ -279,19 +279,85 @@ describe('Seamless play', () => {
   }, 30000);
 });
 
-describe('Crash safety', () => {
-  it('returns table chips to wallets if the server dies mid-hand', async () => {
-    const a = await newPlayer('cr'); const b = await newPlayer('cr');
+async function seatsLeft() { return (await query('select count(*)::int as n from seats'))[0].n as number; }
+
+describe('Restarts', () => {
+  it('carries a hand in progress on through a redeploy (graceful stop)', async () => {
+    const a = await newPlayer('rs'); const b = await newPlayer('rs');
     const { data } = await a.emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
-    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { tableId: data.tableId });
+    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { code: data.code });
     await a.emit('table:sit', { tableId: data.tableId, seat: 0, buyIn: 3000 });
     await b.emit('table:sit', { tableId: data.tableId, seat: 1, buyIn: 3000 });
     a.auto = true; b.auto = true;
     await waitFor(() => (a.state?.handNo ?? 0) >= 3, 30000);
+    // Stop playing so the hand is still running when the server goes down.
+    a.auto = false; b.auto = false;
+    await waitFor(() => !!a.state?.hand, 10000);
+    const before = a.state;
+    const myCards = before.seats[before.you.seat].cards;
+    const potBefore = before.hand.pot;
+    await stopServer('SIGTERM');
+    a.socket.close(); b.socket.close();
+    await startServer({ TURN_SECONDS: '30' });
+    const a2 = await connect(a.name, a.token); const b2 = await connect(b.name, b.token);
+    await waitFor(() => !!a2.state && !!b2.state, 10000);
+    // Same table by code, same hand, same cards and pot.
+    expect((await a2.emit('table:watch', { code: data.code })).ok).toBe(true);
+    expect(a2.state.handNo).toBe(before.handNo);
+    expect(a2.state.hand).toBeTruthy();
+    expect(a2.state.seats[a2.state.you.seat].cards).toEqual(myCards);
+    expect(a2.state.hand.pot).toBe(potBefore);
+    // Nobody else's cards leak after a restore either.
+    expect(b2.state.seats[a2.state.you.seat].cards).toBeNull();
+    expect(await seatsLeft()).toBe(2);
+    // Play carries on.
+    a2.auto = true; b2.auto = true; autoPlay(a2); autoPlay(b2);
+    await waitFor(() => (a2.state?.handNo ?? 0) >= before.handNo + 3, 30000);
+    a2.auto = false; b2.auto = false;
+    await a2.emit('table:leave', { tableId: data.tableId }); await b2.emit('table:leave', { tableId: data.tableId });
+    await waitFor(async () => (await seatsLeft()) === 0, 15000);
+    await expectChipsConserved();
+    a2.socket.close(); b2.socket.close();
+    await stopServer(); await startServer();
+  }, 90000);
+
+  it('keeps tables and chips through a crash (no time to save)', async () => {
+    const a = await newPlayer('cr'); const b = await newPlayer('cr');
+    const { data } = await a.emit('table:create', { game: 'teenpatti', boot: 10, bots: false });
+    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { tableId: data.tableId });
+    await waitFor(() => !!a.state, 5000);
+    const min = a.state.settings.minBuyIn;
+    await a.emit('table:sit', { tableId: data.tableId, seat: 0, buyIn: min * 2 });
+    await b.emit('table:sit', { tableId: data.tableId, seat: 1, buyIn: min * 2 });
+    a.auto = true; b.auto = true;
+    await waitFor(() => (a.state?.handNo ?? 0) >= 4, 30000);
     await stopServer('SIGKILL');
     a.socket.close(); b.socket.close();
     await startServer();
-    expect((await query('select count(*)::int as n from seats'))[0].n).toBe(0);
+    await expectChipsConserved();
+    const a2 = await connect(a.name, a.token); const b2 = await connect(b.name, b.token);
+    await waitFor(() => !!a2.state && !!b2.state, 10000);
+    expect((await a2.emit('table:watch', { code: data.code })).ok).toBe(true);
+    a2.auto = true; b2.auto = true; autoPlay(a2); autoPlay(b2);
+    const n = a2.state.handNo;
+    await waitFor(() => (a2.state?.handNo ?? 0) >= n + 3, 30000);
+    a2.auto = false; b2.auto = false;
+    await a2.emit('table:leave', { tableId: data.tableId }); await b2.emit('table:leave', { tableId: data.tableId });
+    await waitFor(async () => (await seatsLeft()) === 0, 15000);
+    await expectChipsConserved();
+    a2.socket.close(); b2.socket.close();
+  }, 90000);
+
+  it('returns chips nobody holds after a restart', async () => {
+    const p = await newPlayer('or');
+    const { token } = p;
+    p.socket.close();
+    const me = await api('me', undefined, token);
+    await query('update users set chips = chips - 500 where id=$1', [me.user.id]);
+    await query("insert into seats(user_id, table_id, stack) values ($1, 'gone-table', 500)", [me.user.id]);
+    await stopServer(); await startServer();
+    expect(await seatsLeft()).toBe(0);
+    expect((await api('me', undefined, token)).chips).toBe(me.chips);
     await expectChipsConserved();
   }, 60000);
 });

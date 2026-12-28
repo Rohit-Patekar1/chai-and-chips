@@ -43,5 +43,11 @@ create table if not exists hand_players (
   pot bigint not null,
   primary key (hand_id, user_id)
 );
+create table if not exists table_state (
+  table_id text primary key,
+  version bigint not null,
+  state jsonb not null,
+  updated_at timestamptz not null default now()
+);
 create index if not exists hand_players_user_idx on hand_players(user_id, hand_id desc);
 `;

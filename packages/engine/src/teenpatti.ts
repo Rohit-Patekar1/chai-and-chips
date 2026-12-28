@@ -75,6 +75,16 @@ export class TeenPattiHand {
   result: TPResult | null = null;
   log: TPLogEntry[] = [];
 
+  /** Everything needed to carry this hand on after a server restart, deck included. Keep it server-side only. */
+  toState(): Record<string, unknown> { return JSON.parse(JSON.stringify(this)); }
+
+  /** Rebuild a hand saved with toState(); play continues exactly where it stopped. */
+  static fromState(state: Record<string, unknown>): TeenPattiHand {
+    const h = Object.create(TeenPattiHand.prototype) as TeenPattiHand;
+    Object.assign(h, JSON.parse(JSON.stringify(state)));
+    return h;
+  }
+
   constructor(cfg: TeenPattiConfig) {
     if (cfg.players.length < 2) throw new Error('Need at least 2 players');
     if (cfg.players.length > 17) throw new Error('Too many players for one deck');

@@ -6,7 +6,7 @@ import { existsSync } from 'fs';
 import { join, resolve } from 'path';
 import { AppModule } from './app.module';
 import { DbService } from './db/db.service';
-import { StoreService } from './db/store.service';
+import { TablesService } from './game/tables.service';
 import { config } from './config';
 
 async function bootstrap() {
@@ -15,8 +15,6 @@ async function bootstrap() {
   app.enableShutdownHooks();
   const db = app.get(DbService);
   await db.migrate();
-  const refunded = await app.get(StoreService).recoverSeats();
-  if (refunded) log.warn(`Returned table chips to ${refunded} wallets after a restart`);
 
   // Serve the built web app from the same service (one deploy, one URL).
   const webDist = config.webDist || resolve(__dirname, '../../web/dist');
@@ -27,7 +25,10 @@ async function bootstrap() {
   } else {
     log.warn(`Web build not found at ${webDist}; API only`);
   }
+  // Answer health checks straight away: during a deploy the old server only lets go of the tables
+  // once this one is healthy, and the tables come back as soon as it does.
   await app.listen(config.port, '0.0.0.0');
   log.log(`Chai & Chips running on port ${config.port}`);
+  await app.get(TablesService).init();
 }
 bootstrap();

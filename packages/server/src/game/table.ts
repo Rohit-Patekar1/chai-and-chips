@@ -43,10 +43,15 @@ export interface TableEnv {
   sit(userId: string, tableId: string, buyIn: number): Promise<void>;
   topUp(userId: string, amount: number): Promise<void>;
   cashOut(userId: string, stack: number, tableId: string): Promise<void>;
+  /** Save a finished hand, and in the same transaction the table's saved state right after it. */
   recordHand(h: {
     tableId: string; tableName: string; game: string; startedAt: Date; pot: number; summary: unknown;
     players: { userId: string; net: number; won: boolean; stackAfter: number }[];
-  }): Promise<string | null>;
+  }, saved: SavedState): Promise<string | null>;
+  /** Save the whole table so a restart can carry on from here. Older versions never overwrite newer ones. */
+  saveState(saved: SavedState): Promise<void>;
+  /** Forget the saved table (it closed for good). */
+  deleteState(tableId: string): Promise<void>;
   /** Send this user their personal view of the table. */
   emitView(userId: string, view: TableView): void;
   /** Wallet or seat changed for this user. */
@@ -58,7 +63,7 @@ export interface TableEnv {
   log(msg: string): void;
 }
 
-interface Seat {
+export interface Seat {
   seat: number;
   userId: string;
   name: string;
@@ -75,6 +80,25 @@ interface Seat {
   /** Buy back in automatically, up to the original buy-in, when chips run below what the table needs. */
   autoTopUp: boolean;
   buyInTarget: number;
+}
+
+/** A table as saved in the database, enough to carry on after a restart. Holds the deck, so it never goes to players. */
+export interface SavedState { tableId: string; version: number; state: TableSnapshot }
+
+export interface TableSnapshot {
+  v: 1;
+  settings: TableSettings;
+  seats: (Seat | null)[];
+  hand: null | { kind: GameKind; state: Record<string, unknown> };
+  handNo: number;
+  handStartedAt: string;
+  dealerSeat: number;
+  phase: TableView['phase'];
+  result: TableView['result'];
+  chat: ChatMessage[];
+  peeks: [string, string[]][];
+  botCounter: number;
+  lastActivity: number;
 }
 
 export interface ChatMessage { name: string; text: string; at: number; system?: boolean }
@@ -138,6 +162,12 @@ export class Table {
   private queue: Promise<unknown> = Promise.resolve();
   private botCounter = 0;
   private closed = false;
+  private closedMessage = 'This table has closed';
+  /** Saved-state version; each save gets the next one. */
+  private version = 0;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Saves run one after another so the newest state is always the one left in the database. */
+  private persistChain: Promise<unknown> = Promise.resolve();
   lastActivity = Date.now();
 
   constructor(settings: TableSettings, private readonly t: TableTimings, private readonly env: TableEnv) {
@@ -154,7 +184,7 @@ export class Table {
   /** Run table work one call at a time so async database writes never interleave. */
   private run<T>(fn: () => Promise<T> | T): Promise<T> {
     const p = this.queue.then(async () => {
-      if (this.closed) throw new TableError('This table has closed');
+      if (this.closed) throw new TableError(this.closedMessage);
       try { return await fn(); }
       finally { while (this.pending.length) await this.pending.shift(); }
     });
@@ -166,6 +196,8 @@ export class Table {
 
   watch(userId: string) { this.watchers.add(userId); this.lastActivity = Date.now(); this.sendTo(userId); }
   unwatch(userId: string) { this.watchers.delete(userId); }
+
+  get handInProgress() { return !!this.hand && !this.hand.isOver; }
 
   hasUser(userId: string) { return this.seats.some((x) => x?.userId === userId); }
   seatOf(userId: string) { return this.seats.find((x) => x?.userId === userId)?.seat ?? null; }
@@ -321,13 +353,132 @@ export class Table {
     });
   }
 
-  /** Free every seat (shutdown or idle private table). */
-  close() {
-    return this.run(async () => {
+  /** Free every seat and forget the table (an idle private table closing for good). */
+  async close() {
+    await this.run(async () => {
       this.clearTimers();
       for (const seat of this.players()) await this.cashOutSeat(seat, true);
       this.closed = true;
     });
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = null;
+    await this.persistChain.catch(() => undefined);
+    await this.env.deleteState(this.s.id).catch((e) => this.env.log(`deleteState failed: ${e.message}`));
+  }
+
+  /**
+   * Server shutting down for a restart: stop the clock, save everything (hand in progress included) and
+   * keep every seat, so the next server carries on from exactly here.
+   */
+  async freeze() {
+    await this.run(() => {
+      this.clearTimers();
+      this.closed = true;
+      this.closedMessage = 'The game is restarting, back in a moment';
+    }).catch(() => undefined);
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = null;
+    await this.persistNow();
+  }
+
+  // ---------- saving and restoring ----------
+
+  snapshot(): TableSnapshot {
+    const h = this.hand;
+    return JSON.parse(JSON.stringify({
+      v: 1,
+      settings: this.s,
+      seats: this.seats,
+      hand: h ? { kind: h instanceof HoldemHand ? 'holdem' : 'teenpatti', state: h.toState() } : null,
+      handNo: this.handNo,
+      handStartedAt: this.handStartedAt.toISOString(),
+      dealerSeat: this.dealerSeat,
+      phase: this.phase,
+      result: this.result,
+      chat: this.chat,
+      peeks: [...this.peeks.entries()].map(([k, v]) => [k, [...v]]),
+      botCounter: this.botCounter,
+      lastActivity: this.lastActivity,
+    }));
+  }
+
+  /** Rebuild a table from its saved state. Call reconcile() and then resume() before play. */
+  static fromSaved(saved: SavedState, t: TableTimings, env: TableEnv, settings?: TableSettings): Table {
+    const st = saved.state;
+    const table = new Table(settings ?? st.settings, t, env);
+    const now = Date.now();
+    for (let i = 0; i < table.seats.length; i++) {
+      const seat = st.seats[i] ?? null;
+      if (!seat) continue;
+      // Everyone counts as away until their browser reconnects; the usual grace period applies.
+      table.seats[i] = { ...seat, seat: i, connected: seat.isBot, disconnectedAt: seat.isBot ? null : now, missedTurns: 0 };
+    }
+    if (st.hand) table.hand = st.hand.kind === 'holdem' ? HoldemHand.fromState(st.hand.state) : TeenPattiHand.fromState(st.hand.state);
+    table.handNo = st.handNo;
+    table.handStartedAt = new Date(st.handStartedAt);
+    table.dealerSeat = st.dealerSeat;
+    table.phase = table.hand ? 'playing' : st.phase === 'playing' ? 'waiting' : st.phase;
+    table.result = st.result;
+    table.chat = st.chat ?? [];
+    table.peeks = new Map((st.peeks ?? []).map(([k, v]) => [k, new Set(v)]));
+    table.botCounter = st.botCounter ?? 0;
+    table.lastActivity = st.lastActivity ?? now;
+    table.version = saved.version;
+    return table;
+  }
+
+  /**
+   * Match restored seats to the chips the database holds for them. The database is the truth for people's
+   * chips: a seat it no longer has is dropped, and a top-up or cash-out that landed just before the
+   * restart is applied. Returns the people still seated here.
+   */
+  reconcile(rows: Map<string, { tableId: string; stack: number }>): string[] {
+    const kept: string[] = [];
+    const h = this.hand;
+    for (const seat of this.humans()) {
+      const row = rows.get(seat.userId);
+      const hp = h && !h.isOver ? h.players.find((p) => p.id === seat.userId) : undefined;
+      if (!row || row.tableId !== this.s.id) {
+        if (hp) { seat.leaving = true; seat.stack = 0; seat.pendingTopUp = 0; this.env.log(`seat for ${seat.userId} missing in hand; folding out`); }
+        else { this.seats[seat.seat] = null; this.env.log(`seat for ${seat.userId} no longer held; dropped`); }
+        continue;
+      }
+      const expected = (hp ? hp.startStack : seat.stack) + seat.pendingTopUp;
+      const diff = row.stack - expected;
+      if (diff !== 0) {
+        this.env.log(`seat for ${seat.userId} adjusted by ${diff} to match saved chips`);
+        if (hp) seat.pendingTopUp = Math.max(0, seat.pendingTopUp + diff);
+        else { seat.stack = row.stack; seat.pendingTopUp = 0; }
+      }
+      kept.push(seat.userId);
+    }
+    return kept;
+  }
+
+  /** Start the clock again after a restore: the player to act gets a fresh turn. */
+  resume() {
+    return this.run(() => {
+      if (this.hand) {
+        this.system('The game restarted. Play carries on from where it stopped');
+        if (this.hand.isOver) this.endHand();
+        else this.afterChange(); // a player marked as leaving folds when their turn comes
+      } else {
+        this.balanceBots();
+        this.broadcast();
+        this.maybeScheduleStart();
+      }
+    });
+  }
+
+  private persistSoon() {
+    if (this.persistTimer || this.closed) return;
+    this.persistTimer = setTimeout(() => { this.persistTimer = null; void this.persistNow(); }, 250);
+  }
+
+  private persistNow(): Promise<void> {
+    const p = this.persistChain.then(() => this.env.saveState({ tableId: this.s.id, version: ++this.version, state: this.snapshot() }));
+    this.persistChain = p.catch((e) => this.env.log(`saveState failed: ${e.message}`));
+    return this.persistChain as Promise<void>;
   }
 
   // ---------- hand lifecycle ----------
@@ -578,7 +729,10 @@ export class Table {
     this.phase = 'result';
     this.broadcast();
     // Persist, then tidy seats, before the next queued call runs.
-    this.pending.push(this.env.recordHand(record)
+    const saved = this.persistChain.then(() =>
+      this.env.recordHand(record, { tableId: this.s.id, version: ++this.version, state: this.snapshot() }));
+    this.persistChain = saved.catch(() => undefined);
+    this.pending.push(saved
       .catch((e) => this.env.log(`recordHand failed: ${e.message}`))
       .then(() => this.afterHandHousekeeping())
       .catch((e) => this.env.log(`housekeeping failed: ${e.message}`)));
@@ -696,6 +850,7 @@ export class Table {
     for (const s of this.humans()) users.add(s.userId);
     for (const u of users) this.sendTo(u);
     this.env.changed(this);
+    this.persistSoon();
   }
 
   sendTo(userId: string) { this.env.emitView(userId, this.viewFor(userId)); }

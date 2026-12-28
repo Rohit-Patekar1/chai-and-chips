@@ -100,6 +100,9 @@ export class PracticeTransport extends Emitter implements Transport {
           ls.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, 30)));
           return null;
         },
+        // Practice tables live in this browser tab only, so there is nothing to save for restarts.
+        saveState: async () => undefined,
+        deleteState: async () => undefined,
         emitView: (_u, v: TableView) => this.fire('table:state', v),
         walletChanged: () => this.fire('wallet', { chips: this.wallet, seat: null }),
         changed: () => undefined,
