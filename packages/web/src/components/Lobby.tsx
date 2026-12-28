@@ -7,7 +7,8 @@ import { api } from '../api';
 import { fmt, short, AVATARS, AVATAR_BG, GAME_NAME } from '../format';
 import { FriendsTab } from './Friends';
 import { Replay } from './Replay';
-import { Icon, useToasts } from './ui';
+import { useInstall } from '../install';
+import { Icon, useToasts, Modal } from './ui';
 import { Card } from './Card';
 
 interface Props {
@@ -21,6 +22,8 @@ type Tab = 'tables' | 'private' | 'friends' | 'stats' | 'history' | 'top' | 'rul
 
 export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, seat, lastTable }: Props) {
   const practice = transport.kind === 'practice';
+  const install = useInstall();
+  const [iosHelp, setIosHelp] = useState(false);
   const [tab, setTab] = useState<Tab>('tables');
   const [tables, setTables] = useState<LobbyTable[]>([]);
   const [bonusAt, setBonusAt] = useState<string | null>(ls.getItem('cc.bonusAt'));
@@ -62,6 +65,11 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
         {practice && (
           <button className="btn small ghost" onClick={() => { ls.setItem('cc.practice.wallet', '100000'); onWallet(100000); toast('Practice chips reset', 'ok'); }}>Reset chips</button>
         )}
+        {install.available && (
+          <button className="btn small ghost install-btn" onClick={async () => { if (install.ios) setIosHelp(true); else if (await install.prompt()) toast('Added to your home screen', 'ok'); }}>
+            <Icon name="download" /><span className="hide-sm">Install app</span>
+          </button>
+        )}
         <div className="me-chip">
           <span className="mini-av" style={{ background: AVATAR_BG[user.avatar % 12] }}>{AVATARS[user.avatar % 12]}</span>
           <span className="hide-sm">{user.username}</span>
@@ -69,6 +77,16 @@ export function Lobby({ transport, user, wallet, onOpen, onLogout, onWallet, sea
         </div>
       </header>
 
+      {iosHelp && (
+        <Modal title="Add Chai & Chips to your home screen" onClose={() => setIosHelp(false)}>
+          <ol className="ios-steps">
+            <li>Tap the <b>Share</b> button in Safari’s toolbar (the square with an arrow).</li>
+            <li>Scroll down and tap <b>Add to Home Screen</b>.</li>
+            <li>Tap <b>Add</b>. The game opens full screen from its new icon.</li>
+          </ol>
+          <button className="btn gold wide" onClick={() => setIosHelp(false)}>Got it</button>
+        </Modal>
+      )}
       {seat && (
         <button className="rejoin" onClick={() => onOpen(seat.tableId)}><Icon name="play" /> You’re seated at <b>{seat.name}</b>. Tap to go back.</button>
       )}

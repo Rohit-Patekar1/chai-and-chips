@@ -56,6 +56,8 @@ export interface TableEnv {
   deleteState(tableId: string): Promise<void>;
   /** Send this user their personal view of the table. */
   emitView(userId: string, view: TableView): void;
+  /** Send this user a one-off table event (an emoji reaction). */
+  emitEvent(userId: string, event: string, data: unknown): void;
   /** Wallet or seat changed for this user. */
   walletChanged(userId: string): void;
   /** Table list summary changed. */
@@ -143,6 +145,8 @@ export interface TableView {
 }
 
 const SEAT_TIMEOUTS_BEFORE_SIT_OUT = 2;
+/** The emoji reactions players can send at the table. */
+export const REACTIONS = ['👏', '😂', '😮', '😎', '🔥', '🙏', '😡', '☕'];
 
 export class Table {
   readonly s: TableSettings;
@@ -317,6 +321,16 @@ export class Table {
       this.pushChat({ name, text: clean, at: Date.now() });
       this.broadcast();
     });
+  }
+
+  /** A quick emoji from a player or a watcher. Shown for a moment over their seat; not saved. */
+  react(userId: string, name: string, emoji: unknown) {
+    if (!this.canSeeTable(userId)) throw new TableError('Join the table first');
+    if (typeof emoji !== 'string' || !REACTIONS.includes(emoji)) throw new TableError('Pick one of the reactions');
+    const event = { seat: this.seatOf(userId), name, emoji, at: Date.now() };
+    const users = new Set<string>(this.watchers);
+    for (const s of this.humans()) users.add(s.userId);
+    for (const u of users) this.env.emitEvent(u, 'table:reaction', event);
   }
 
   holdemAction(userId: string, action: HoldemAction) {

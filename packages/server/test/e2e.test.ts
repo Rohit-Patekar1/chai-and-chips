@@ -317,6 +317,28 @@ describe('Teen Patti modes', () => {
   }, 30000);
 });
 
+describe('Emoji reactions', () => {
+  it('shows a reaction to everyone at the table, from the right seat, and refuses others', async () => {
+    const a = await newPlayer('em'); const b = await newPlayer('em');
+    const { data } = await a.emit('table:create', { game: 'holdem', bigBlind: 20, bots: false });
+    await a.emit('table:watch', { tableId: data.tableId }); await b.emit('table:watch', { tableId: data.tableId });
+    await a.emit('table:sit', { tableId: data.tableId, seat: 3, buyIn: 2000 });
+    const got = new Promise<any>((r) => b.socket.once('table:reaction', r));
+    expect((await a.emit('table:react', { tableId: data.tableId, emoji: '🔥' })).ok).toBe(true);
+    const r = await got;
+    expect(r.emoji).toBe('🔥'); expect(r.seat).toBe(3); expect(r.name).toBe(a.name);
+    expect((await a.emit('table:react', { tableId: data.tableId, emoji: '👏' })).ok).toBe(false); // too fast
+    await new Promise((x) => setTimeout(x, 1300));
+    expect((await a.emit('table:react', { tableId: data.tableId, emoji: '<script>' })).ok).toBe(false);
+    // A watcher can react too, from no seat.
+    const got2 = new Promise<any>((r2) => a.socket.once('table:reaction', r2));
+    expect((await b.emit('table:react', { tableId: data.tableId, emoji: '☕' })).ok).toBe(true);
+    expect((await got2).seat).toBeNull();
+    await a.emit('table:leave', { tableId: data.tableId });
+    a.socket.close(); b.socket.close();
+  }, 30000);
+});
+
 describe('Hand replay', () => {
   it('rebuilds every saved hand step by step, matching the saved pot and results', async () => {
     const ps = await Promise.all([0, 1, 2].map(() => newPlayer('rp')));
@@ -497,7 +519,8 @@ describe('Restarts', () => {
     await query('update users set chips = chips - 500 where id=$1', [me.user.id]);
     await query("insert into seats(user_id, table_id, stack) values ($1, 'gone-table', 500)", [me.user.id]);
     await stopServer(); await startServer();
-    expect((await query('select count(*)::int as n from seats where user_id=$1', [me.user.id]))[0].n).toBe(0);
+    // Health answers before the tables are back, so wait for the refund.
+    await waitFor(async () => (await query('select count(*)::int as n from seats where user_id=$1', [me.user.id]))[0].n === 0, 10000);
     expect((await api('me', undefined, token)).chips).toBe(me.chips);
     await expectChipsConserved();
   }, 60000);

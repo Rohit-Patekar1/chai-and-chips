@@ -7,7 +7,7 @@ import { Card } from './Card';
 import { Avatar, PeerAudio } from './Avatar';
 import { ChipStack } from './Chips';
 import { fmt, short, ACTION_LABEL, GAME_NAME } from '../format';
-import { sfx, isMuted, setMuted } from '../sound';
+import { sfx, isMuted, setMuted, actionSound } from '../sound';
 import { Modal, useToasts, Icon } from './ui';
 import { evaluateBest, evaluateTeenPattiVariant, wildRanks, rankOf, TEEN_PATTI_VARIANT_NAMES } from '@cc/engine';
 
@@ -46,6 +46,7 @@ function seatPositions(n: number, mySeat: number | null, landscape: boolean) {
 
 const RANK_NAMES: Record<string, string> = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: 'Ten', '9': 'Nine', '8': 'Eight', '7': 'Seven', '6': 'Six', '5': 'Five', '4': 'Four', '3': 'Three', '2': 'Two' };
 const rankName = (c: string) => RANK_NAMES[c[0]] ?? c[0];
+const REACTIONS = ['👏', '😂', '😮', '😎', '🔥', '🙏', '😡', '☕'];
 
 export function TableScreen({ transport, user, tableId, wallet, onExit }: Props) {
   const [view, setView] = useState<TableView | null>(null);
@@ -67,6 +68,10 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
   const callRef = useRef<TableCall | null>(null);
   const lastTurn = useRef('');
   const lastHand = useRef(0);
+  const lastBoard = useRef(0);
+  const heard = useRef(new Set<string>());
+  const [reactions, setReactions] = useState<{ id: number; seat: number | null; emoji: string; name: string }[]>([]);
+  const [reactOpen, setReactOpen] = useState(false);
   const lastChat = useRef(0);
   const online = transport.kind === 'online';
 
@@ -79,8 +84,15 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
     });
     const watch = () => transport.emit('table:watch', { tableId }).catch((e) => toast(e.message, 'error'));
     const off2 = transport.on('reconnected', watch);
+    let rid = 0;
+    const off3 = transport.on('table:reaction', (r: { seat: number | null; emoji: string; name: string }) => {
+      const id = ++rid + Date.now();
+      setReactions((list) => [...list.slice(-11), { id, ...r }]);
+      sfx.pop();
+      setTimeout(() => setReactions((list) => list.filter((x) => x.id !== id)), 2600);
+    });
     watch();
-    return () => { off(); off2(); transport.emit('table:unwatch').catch(() => undefined); callRef.current?.leave(); };
+    return () => { off(); off2(); off3(); transport.emit('table:unwatch').catch(() => undefined); callRef.current?.leave(); };
   }, [transport, tableId, toast]);
 
   const me = view && view.you.seat !== null ? view.seats[view.you.seat] : null;
@@ -92,8 +104,25 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
     const key = myTurn ? `${view.handNo}:${view.hand?.deadline}` : '';
     if (myTurn && key !== lastTurn.current) { sfx.turn(); if (navigator.vibrate) navigator.vibrate(60); }
     lastTurn.current = key;
-    if (view.handNo !== lastHand.current && view.phase === 'playing') { sfx.card(); lastHand.current = view.handNo; }
-    if (view.result && view.result.winners.some((w) => w.seat === view.you.seat) && lastHand.current !== -view.handNo) { sfx.win(); lastHand.current = -view.handNo; }
+    if (view.handNo !== lastHand.current && view.phase === 'playing') {
+      const dealt = view.seats.filter((s) => s?.inHand).length * (view.game === 'holdem' ? 2 : 3);
+      sfx.deal(dealt); lastHand.current = view.handNo; lastBoard.current = 0;
+    }
+    // Everyone's moves make their sound once.
+    for (const s of view.seats) {
+      const a = s?.lastAction; if (!s || !a) continue;
+      const k = `${view.handNo}:${s.seat}:${a.at}`;
+      if (heard.current.has(k)) continue;
+      heard.current.add(k);
+      if (Date.now() + offset - a.at < 3000) actionSound(a.type, a.amount);
+    }
+    if (heard.current.size > 400) heard.current = new Set([...heard.current].slice(-100));
+    const board = view.hand?.board.length ?? 0;
+    if (board > lastBoard.current) { for (let i = 0; i < board - lastBoard.current; i++) sfx.card(i * 0.09); lastBoard.current = board; }
+    if (view.result && lastHand.current !== -view.handNo) {
+      if (view.result.winners.some((w) => w.seat === view.you.seat)) sfx.win(); else sfx.pot();
+      lastHand.current = -view.handNo;
+    }
     const msgs = view.chat.filter((m) => !m.system).length;
     if (msgs > lastChat.current && !chatOpen && lastChat.current) setUnread((u) => u + msgs - lastChat.current);
     lastChat.current = msgs;
@@ -338,6 +367,14 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
               return p ? <div key={`win${view.handNo}-${w.seat}`} className="win-fly" style={{ '--tx': -p.dx, '--ty': -p.dy } as React.CSSProperties}><ChipStack amount={w.amount} label={false} /></div> : null;
             })}
             {view.seats.map(renderSeat)}
+            {reactions.map((r, k) => {
+              const p = r.seat !== null ? positions[r.seat] : null;
+              return (
+                <div key={r.id} className={`reaction ${p ? '' : 'from-rail'}`} style={p ? { left: `${p.x}%`, top: `${p.y}%` } : { left: `${50 + ((k % 5) - 2) * 8}%`, top: '86%' }}>
+                  <span>{r.emoji}</span>{!p && <small>{r.name}</small>}
+                </div>
+              );
+            })}
           </div>
         </div></div>
       </div>
@@ -354,7 +391,7 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
             <div className={`my-cards ${me?.folded ? 'folded' : ''}`}>
               {me?.inHand && (myCards ?? Array(me.cardCount).fill(null)).map((c, k) => <Card key={`${view.handNo}-${k}-${c ?? 'b'}`} card={c} size="lg" delay={k * 80} wild={!!c && wild.includes(rankOf(c))} />)}
               {me?.inHand && view.you.canSee && (
-                <button className="see-btn" onClick={() => act('tp:see', {}, sfx.card)}><Icon name="eye" /> See cards</button>
+                <button className="see-btn" onClick={() => act('tp:see', {})}><Icon name="eye" /> See cards</button>
               )}
               {(me?.handName || myHandLabel) && <div className="my-hand-name">{me?.handName ?? myHandLabel}</div>}
             </div>
@@ -386,12 +423,12 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
                     </div>
                   )}
                   <div className="btn-row">
-                    <button className="btn act fold" disabled={busy} onClick={() => act('holdem:act', { type: 'fold' }, sfx.fold)}>Fold</button>
+                    <button className="btn act fold" disabled={busy} onClick={() => act('holdem:act', { type: 'fold' })}>Fold</button>
                     {hl.check
                       ? <button className="btn act check" disabled={busy} onClick={() => act('holdem:act', { type: 'check' })}>Check</button>
-                      : <button className="btn act call" disabled={busy} onClick={() => act('holdem:act', { type: 'call' }, sfx.chip)}>Call {fmt(hl.callAmount)}</button>}
+                      : <button className="btn act call" disabled={busy} onClick={() => act('holdem:act', { type: 'call' })}>Call {fmt(hl.callAmount)}</button>}
                     {hl.raise && (
-                      <button className="btn act raise" disabled={busy} onClick={() => (!landscape && !raiseOpen) ? setRaiseOpen(true) : act('holdem:act', raise >= hl.maxRaiseTo ? { type: 'allin' } : { type: 'raise', amount: raise }, sfx.chip)}>
+                      <button className="btn act raise" disabled={busy} onClick={() => (!landscape && !raiseOpen) ? setRaiseOpen(true) : act('holdem:act', raise >= hl.maxRaiseTo ? { type: 'allin' } : { type: 'raise', amount: raise })}>
                         {!landscape && !raiseOpen ? ((hand?.currentBet ?? 0) === 0 ? 'Bet…' : 'Raise…') : raise >= hl.maxRaiseTo ? `All-in ${fmt(hl.maxRaiseTo)}` : `${(hand?.currentBet ?? 0) === 0 ? 'Bet' : 'Raise to'} ${fmt(raise)}`}
                       </button>
                     )}
@@ -401,11 +438,11 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
 
               {tl && (
                 <div className="btn-row tp-actions">
-                  <button className="btn act fold" disabled={busy} onClick={() => act('tp:act', { type: 'pack' }, sfx.fold)}>Pack</button>
-                  <button className="btn act call" disabled={busy} onClick={() => act('tp:act', { type: 'chaal' }, sfx.chip)}>{me?.seen ? 'Chaal' : 'Blind'} {fmt(tl.chaalAmount)}</button>
-                  {tl.raise && <button className="btn act raise" disabled={busy} onClick={() => act('tp:act', { type: 'raise' }, sfx.chip)}>{me?.seen ? 'Raise' : 'Blind'} {fmt(tl.raiseAmount)}</button>}
-                  {tl.show && <button className="btn act show" disabled={busy} onClick={() => act('tp:act', { type: 'show' }, sfx.chip)}>Show {fmt(tl.showAmount)}</button>}
-                  {tl.sideshow && <button className="btn act side" disabled={busy} onClick={() => act('tp:act', { type: 'sideshow' }, sfx.chip)}>Side show {fmt(tl.sideshowAmount)}</button>}
+                  <button className="btn act fold" disabled={busy} onClick={() => act('tp:act', { type: 'pack' })}>Pack</button>
+                  <button className="btn act call" disabled={busy} onClick={() => act('tp:act', { type: 'chaal' })}>{me?.seen ? 'Chaal' : 'Blind'} {fmt(tl.chaalAmount)}</button>
+                  {tl.raise && <button className="btn act raise" disabled={busy} onClick={() => act('tp:act', { type: 'raise' })}>{me?.seen ? 'Raise' : 'Blind'} {fmt(tl.raiseAmount)}</button>}
+                  {tl.show && <button className="btn act show" disabled={busy} onClick={() => act('tp:act', { type: 'show' })}>Show {fmt(tl.showAmount)}</button>}
+                  {tl.sideshow && <button className="btn act side" disabled={busy} onClick={() => act('tp:act', { type: 'sideshow' })}>Side show {fmt(tl.sideshowAmount)}</button>}
                 </div>
               )}
 
@@ -419,6 +456,16 @@ export function TableScreen({ transport, user, tableId, wallet, onExit }: Props)
             </div>
 
             <div className="me-menu">
+              <div className="react-menu">
+                <button className="icon-btn" title="Send a reaction" onClick={() => setReactOpen(!reactOpen)}><span className="emoji-ico">😊</span></button>
+                {reactOpen && (
+                  <div className="react-pop" onClick={() => setReactOpen(false)}>
+                    {REACTIONS.map((e) => (
+                      <button key={e} onClick={() => transport.emit('table:react', { tableId, emoji: e }).catch((x) => toast(x.message, 'info'))}>{e}</button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <button className="icon-btn" title="Seat options" onClick={() => setMenuOpen(!menuOpen)}><Icon name="dots" /></button>
               {menuOpen && (
                 <div className="menu-pop" onClick={() => setMenuOpen(false)}>

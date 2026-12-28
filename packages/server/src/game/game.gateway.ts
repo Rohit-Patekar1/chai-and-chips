@@ -29,6 +29,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   private watching = new Map<string, string>(); // socketId -> tableId
   private lastChat = new Map<string, number>();
   private lastInvite = new Map<string, number>();
+  private lastReact = new Map<string, number>();
 
   constructor(private readonly auth: AuthService, private readonly tables: TablesService, private readonly store: StoreService) {}
 
@@ -165,6 +166,17 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
       if (Date.now() - last < 700) throw new TableError('Slow down a little');
       this.lastChat.set(u.id, Date.now());
       return this.tables.get(b?.tableId).chatSay(u.id, u.username, b?.text);
+    });
+  }
+
+  @SubscribeMessage('table:react')
+  react(@ConnectedSocket() s: Socket, @MessageBody() b: any) {
+    return this.ack(() => {
+      const u = this.user(s);
+      const last = this.lastReact.get(u.id) ?? 0;
+      if (Date.now() - last < 1200) throw new TableError('One moment');
+      this.lastReact.set(u.id, Date.now());
+      this.tables.get(b?.tableId).react(u.id, u.username, b?.emoji);
     });
   }
 

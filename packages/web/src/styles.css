@@ -337,7 +337,7 @@ label.check { display: flex; align-items: center; gap: 8px; color: var(--text); 
 .presets button:hover { background: rgba(242, 184, 75, 0.2); color: var(--gold2); }
 input[type=range] { width: 100%; accent-color: var(--gold); }
 .action-msg { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; padding: 12px; }
-.me-menu { position: relative; align-self: center; }
+.me-menu { position: relative; align-self: center; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .menu-pop { position: absolute; right: 0; bottom: calc(100% + 8px); background: #1d1530; border: 1px solid var(--line); border-radius: 14px; padding: 6px; display: grid; min-width: 200px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55); animation: pop 0.15s both; z-index: 30; }
 .menu-pop button { text-align: left; padding: 0.65em 0.8em; border-radius: 10px; font-weight: 600; font-size: 0.9rem; }
 .menu-pop button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
@@ -506,3 +506,25 @@ input[type=range] { width: 100%; accent-color: var(--gold); }
 .replay-scrub { width: 100%; margin: 12px 0 6px; accent-color: #f2b544; }
 .replay-controls { display: flex; align-items: center; justify-content: center; gap: 8px; }
 .replay-btn { margin-bottom: 8px; }
+
+/* emoji reactions */
+.reaction { position: absolute; z-index: 30; transform: translate(-50%, -60%); pointer-events: none; display: flex; flex-direction: column; align-items: center;
+  animation: react-float 2.6s ease-out forwards; }
+.reaction span { font-size: clamp(30px, 6cqw, 52px); filter: drop-shadow(0 4px 8px rgba(0,0,0,.5)); }
+.reaction small { font-size: 11px; color: #fff; background: rgba(0,0,0,.55); padding: 1px 6px; border-radius: 8px; margin-top: 2px; }
+@keyframes react-float {
+  0% { opacity: 0; transform: translate(-50%, -40%) scale(.4); }
+  12% { opacity: 1; transform: translate(-50%, -70%) scale(1.25); }
+  25% { transform: translate(-50%, -75%) scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-50%, -170%) scale(1); }
+}
+.react-menu { position: relative; }
+.emoji-ico { font-size: 18px; line-height: 1; }
+.react-pop { position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 40; display: grid; grid-template-columns: repeat(4, 40px); gap: 4px; padding: 6px;
+  border-radius: 14px; background: #1d1531; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 10px 24px rgba(0,0,0,.5); }
+.react-pop button { width: 40px; height: 40px; border: 0; border-radius: 10px; background: transparent; font-size: 22px; cursor: pointer; }
+.react-pop button:hover, .react-pop button:active { background: rgba(255,255,255,.08); transform: scale(1.1); }
+
+.install-btn { display: inline-flex; align-items: center; gap: 6px; }
+.ios-steps { margin: 6px 0 14px; padding-left: 20px; line-height: 1.55; }

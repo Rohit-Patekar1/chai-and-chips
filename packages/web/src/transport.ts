@@ -107,6 +107,7 @@ export class PracticeTransport extends Emitter implements Transport {
         saveState: async () => undefined,
         deleteState: async () => undefined,
         emitView: (_u, v: TableView) => this.fire('table:state', v),
+        emitEvent: (_u, ev, data) => this.fire(ev, data),
         walletChanged: () => this.fire('wallet', { chips: this.wallet, seat: null }),
         changed: () => undefined,
         released: () => undefined,
@@ -138,6 +139,7 @@ export class PracticeTransport extends Emitter implements Transport {
           return this.table(p.tableId).sit(this.user, Number(p.seat), Number(p.buyIn));
         }
         case 'table:leave': return this.table(p.tableId).leave(u);
+        case 'table:react': return this.table(p.tableId).react(u, this.user.username, p.emoji);
         case 'table:sitout': return this.table(p.tableId).setSittingOut(u, !!p.out);
         case 'table:autotopup': return this.table(p.tableId).setAutoTopUp(u, !!p.on);
         case 'table:topup': return this.table(p.tableId).topUp(u, Number(p.amount));

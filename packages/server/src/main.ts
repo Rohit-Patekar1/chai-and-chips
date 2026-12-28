@@ -19,7 +19,16 @@ async function bootstrap() {
   // Serve the built web app from the same service (one deploy, one URL).
   const webDist = config.webDist || resolve(__dirname, '../../web/dist');
   if (existsSync(join(webDist, 'index.html'))) {
-    app.useStaticAssets(webDist, { index: false, maxAge: '1h' });
+    // The service worker and manifest must never be cached long, or an update could not reach phones.
+    app.getHttpAdapter().getInstance().get(['/sw.js', '/manifest.webmanifest'], (req: any, res: any, next: any) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      if (req.path === '/sw.js') res.setHeader('Service-Worker-Allowed', '/');
+      next();
+    });
+    app.useStaticAssets(webDist, { index: false, maxAge: '1h', setHeaders: (res: any, path: string) => {
+      if (/[\\/](sw\.js|manifest\.webmanifest)$/.test(path)) res.setHeader('Cache-Control', 'no-cache');
+      else if (/[\\/]assets[\\/]/.test(path)) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } });
     const indexFile = join(webDist, 'index.html');
     app.getHttpAdapter().getInstance().get(/^\/(?!api\/|socket\.io\/).*/, (_req: any, res: any) => res.sendFile(indexFile));
   } else {

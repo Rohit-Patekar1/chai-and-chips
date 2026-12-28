@@ -124,6 +124,7 @@ export class TablesService implements OnModuleDestroy {
       saveState: (saved: SavedState) => this.store.saveTableState(saved),
       deleteState: (id) => this.store.deleteTableState(id),
       emitView: (u, v: TableView) => this.server?.to(`user:${u}`).emit('table:state', v),
+      emitEvent: (u, ev, data) => this.server?.to(`user:${u}`).emit(ev, data),
       walletChanged: (u) => this.pushWallet(u),
       changed: () => this.lobbyChanged(),
       released: (u) => { if (this.userTable.get(u) === tableId) this.userTable.delete(u); },
